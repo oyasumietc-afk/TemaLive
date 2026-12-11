@@ -37,7 +37,7 @@ const ts = ms => (ms ? new Date(ms).toLocaleString('ja-JP') : '');
 
 const TEST_USERS = [['1001', 'さくら', 'sakura_test'], ['1002', 'ゆうと', 'yuto_test'], ['1003', 'みなみ', 'minami_test'], ['1004', 'Ken', 'ken_test'], ['1005', 'あおい', 'aoi_test']];
 
-export async function createServer({ dir, port = 21213, host = '127.0.0.1', updateCheck = true } = {}) {
+export async function createServer({ dir, port = 21213, host = '127.0.0.1', updateCheck = true, appVersion = APP_VERSION, onUpdate = () => {} } = {}) {
   const store = new Store(dir);
   const mediaDir = join(dir, 'media');
   await mkdir(mediaDir, { recursive: true });
@@ -50,7 +50,7 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
   engine.on('broadcast', msg => { for (const c of clients) if (c.role === 'dashboard' || ['goals', 'goalReached', 'alert', 'event', 'counters', 'ranking', 'jarReload'].includes(msg.kind)) send(c, msg); });
   obs.on('status', s => engine.broadcast({ kind: 'obs', obs: s }));
   // 新しい版のお知らせ（配布先が決まっているときだけ、起動して少ししてから・6時間ごとに確かめる）
-  const updates = createUpdateChecker({ version: APP_VERSION, repo: PKG.temalive?.updateRepo, onChange: u => engine.broadcast({ kind: 'update', update: u }) });
+  const updates = createUpdateChecker({ version: appVersion, repo: PKG.temalive?.updateRepo, onChange: u => { engine.broadcast({ kind: 'update', update: u }); onUpdate(u); } });
   if (updateCheck) updates.start();
   if (engine.settings.obs.autoConnect) obs.connect({ url: engine.settings.obs.url, password: engine.settings.obs.password });
 
@@ -274,7 +274,7 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
 
   await new Promise((ok, fail) => { server.once('error', fail); server.listen(port, host, ok); });
   return {
-    url: `http://127.0.0.1:${port}/`, port, store, engine, obs,
+    url: `http://127.0.0.1:${port}/`, port, store, engine, obs, updates,
     async close() {
       updates.stop(); engine.close(); obs.disconnect();
       for (const c of clients) { try { c.res.end(); } catch {} }

@@ -137,3 +137,5 @@ th.sortable:hover, th.sortable.on { color: var(--text); }
 th.rosterHead { color: var(--text); }
 table.roster th, table.roster td.num, table.roster td.small { white-space: nowrap; }
 table.roster td:nth-child(2) { min-width: 160px; }
+#updateBar { position: fixed; left: 50%; top: 12px; transform: translateX(-50%); z-index: 100; padding: 10px 18px; border-radius: 10px; font-weight: 600;
+  background: linear-gradient(90deg, var(--accent) var(--p, 0%), var(--panel2) var(--p, 0%)); color: #fff; box-shadow: 0 4px 16px #0008; }

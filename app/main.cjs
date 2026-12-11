@@ -20,9 +20,13 @@ else {
   app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
   app.whenReady().then(async () => {
     const { createServer } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'server.mjs')).href);
+    // 前回の更新でダウンロードしたインストーラーを片付ける（まだ使われていれば消せないので、そのときは次回）
+    try { require('node:fs').rmSync(path.join(app.getPath('temp'), 'TemaLive-update'), { recursive: true, force: true }); } catch {}
     const dataDir = path.join(app.getPath('userData'), 'data');
     try {
-      local = await createServer({ dir: dataDir, port: PORT });
+      // 確認用：テストのデータで動かすときだけ、古い版のふりをして更新の流れを試せる
+      const testVersion = process.env.LIVEDECK_TEST_DATA && process.env.LIVEDECK_TEST_VERSION;
+      local = await createServer({ dir: dataDir, port: PORT, onUpdate: u => askUpdate(u), ...(testVersion ? { appVersion: testVersion } : {}) });
     } catch (error) {
       const msg = error && error.code === 'EADDRINUSE'
         ? `ポート ${PORT} が他のアプリで使われているため起動できません。\nTemaLiveが既に起動していないか、タスクマネージャーで確認してください。`
@@ -60,6 +64,51 @@ else {
     win.once('ready-to-show', () => win.show());
     await win.loadURL(local.url);
   });
+
+  // ===== 起動したときの「最新版があります」 =====
+  // アプリを開いて最初に見つかったときだけ聞く（配信中に急に出ないよう、そのあとの定期確認では聞かない。左下のリンクは出る）
+  let asked = false;
+  async function askUpdate(u) {
+    if (asked || u?.state !== 'available' || !win || win.isDestroyed()) return;
+    asked = true;
+    if (!win.isVisible()) await new Promise(r => win.once('show', r));
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'info', title: 'TemaLive', noLink: true, defaultId: 0, cancelId: 1,
+      buttons: ['いま更新する', 'あとで更新する'],
+      message: '最新版があります。更新しますか？',
+      detail: `いまの版：${u.version}\n新しい版：${u.latest}\n\n「いま更新する」を押すと、新しい版をダウンロードして入れ替え、終わったら自動で開き直します。設定や記録はそのまま残ります。`,
+    });
+    if (response !== 0) return;
+    if (!u.installer) { shell.openExternal(u.url); return; }   // インストーラーが見つからないときはダウンロードのページを開く
+    await runUpdate(u);
+  }
+
+  async function runUpdate(u) {
+    const { downloadInstaller } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'update.mjs')).href);
+    const send = (state, percent = 0) => { try { local.engine.broadcast({ kind: 'updateProgress', state, percent, latest: u.latest }); } catch {} };
+    let last = -1;
+    try {
+      send('downloading', 0);
+      const file = await downloadInstaller(u.installer, path.join(app.getPath('temp'), 'TemaLive-update'), {
+        onProgress: p => { const pc = Math.floor(p * 100); if (pc !== last) { last = pc; win?.setProgressBar(p); send('downloading', pc); } },
+      });
+      win?.setProgressBar(-1);
+      send('installing', 100);
+      // 表示なしで入れ替えて（/S）、終わったら新しい版を開く（--force-run）。前と同じ場所に入る
+      const { spawn } = require('node:child_process');
+      spawn(file, ['/S', '--updated', '--force-run'], { detached: true, stdio: 'ignore' }).unref();
+      setTimeout(() => app.quit(), 500);
+    } catch (error) {
+      win?.setProgressBar(-1);
+      send('failed');
+      const { response } = await dialog.showMessageBox(win, {
+        type: 'warning', title: 'TemaLive', noLink: true, defaultId: 0, cancelId: 1, buttons: ['ダウンロードのページを開く', '閉じる'],
+        message: '更新できませんでした',
+        detail: `インターネットの接続を確かめて、あとでもう一度試してください。ダウンロードのページから入れることもできます。\n（${error?.message ?? error}）`,
+      });
+      if (response === 0) shell.openExternal(u.url);
+    }
+  }
 
   app.on('window-all-closed', () => app.quit());
   app.on('before-quit', event => {

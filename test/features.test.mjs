@@ -544,3 +544,33 @@ test('リスナー情報：前の版の記録を開くと、記録に残って�
     } finally { again.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('自動更新：その版のインストーラーだけを選び、大きさと SHA-256 が合ったときだけ残す', async () => {
+  const { pickInstaller, downloadInstaller, createUpdateChecker } = await import('../src/update.mjs');
+  const { createHash } = await import('node:crypto');
+  const data = Buffer.from('fake installer bytes '.repeat(1000));
+  const sha = createHash('sha256').update(data).digest('hex');
+  const repo = 'someone/TemaLive';
+  const asset = (over = {}) => ({ name: 'TemaLive-Setup-0.12.0.exe', size: data.length, digest: 'sha256:' + sha, browser_download_url: `https://github.com/${repo}/releases/download/v0.12.0/TemaLive-Setup-0.12.0.exe`, ...over });
+  assert.deepEqual(pickInstaller([{ name: 'TemaLive-source.zip' }, asset()], repo, '0.12.0'), { name: 'TemaLive-Setup-0.12.0.exe', url: asset().browser_download_url, size: data.length, sha256: sha });
+  assert.equal(pickInstaller([asset({ digest: null })], repo, '0.12.0'), null);                                     // 確かめる値が無い
+  assert.equal(pickInstaller([asset({ browser_download_url: 'https://evil.example/x.exe' })], repo, '0.12.0'), null); // ほかの場所
+  assert.equal(pickInstaller([asset()], repo, '0.13.0'), null);                                                    // 版が違う
+
+  const reply = (status, body) => async () => ({ status, ok: status === 200, json: async () => body });
+  const u = await createUpdateChecker({ version: '0.11.0', repo, fetchImpl: reply(200, { tag_name: 'v0.12.0', assets: [asset()] }) }).check();
+  assert.equal(u.installer.sha256, sha);
+
+  const dir = mkdtempSync(join(tmpdir(), 'temalive-upd-'));
+  try {
+    const body = buf => ({ ok: true, status: 200, body: (async function* () { for (let i = 0; i < buf.length; i += 4096) yield buf.subarray(i, i + 4096); })() });
+    const seen = [];
+    const file = await downloadInstaller(u.installer, dir, { fetchImpl: async () => body(data), onProgress: p => seen.push(p) });
+    assert.equal(readFileSync(file).length, data.length); assert.equal(seen.at(-1), 1);
+    const bad = Buffer.from(data); bad[0] ^= 1;
+    await assert.rejects(downloadInstaller(u.installer, join(dir, 'b'), { fetchImpl: async () => body(bad) }), /DOWNLOAD_HASH/);
+    assert.equal(existsSync(join(dir, 'b', 'TemaLive-Setup-0.12.0.exe')), false); assert.equal(existsSync(join(dir, 'b', 'TemaLive-Setup-0.12.0.exe.part')), false);
+    await assert.rejects(downloadInstaller(u.installer, join(dir, 'c'), { fetchImpl: async () => body(Buffer.concat([data, data])) }), /DOWNLOAD_TOO_BIG/);
+    await assert.rejects(downloadInstaller({ ...u.installer, name: '..\\evil.exe' }, dir, { fetchImpl: async () => body(data) }), /INSTALLER_INFO/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

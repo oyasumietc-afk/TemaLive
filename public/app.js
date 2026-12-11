@@ -107,6 +107,7 @@ function connectEvents() {
         S.counters = m.counters; addRecent(m.feed ?? m.event); if (S.tab === 'live') { renderStats(); renderFeed(); } break;
       case 'goals': S.goals = m.goals; if (S.tab === 'live') renderLiveGoals(); if (S.tab === 'goals' && !goalEditor) renderGoals(); break;
       case 'update': S.update = m.update; renderUpdate(); break;
+      case 'updateProgress': renderUpdateProgress(m); break;
       case 'obs': S.obs = m.obs; renderNav(); if (S.tab === 'settings') renderSettings(); break;
       case 'log': S.logs.unshift({ at: m.at, level: m.level, message: m.message }); S.logs.length = Math.min(S.logs.length, 100); if (S.tab === 'live') renderLogs(); break;
       case 'queue': S.queue = m.length; if (S.tab === 'live') renderLogs(); break;
@@ -128,6 +129,15 @@ function renderNav() {
 }
 
 // 新しい版のお知らせ：左下に出し、押すとダウンロードのページが開く（入れ替えは利用者がインストーラーで行う）
+// 「いま更新する」を押したあとの進み具合（アプリ版）
+function renderUpdateProgress(m) {
+  let bar = $('#updateBar');
+  if (!bar) { bar = el('div', { id: 'updateBar' }); document.body.append(bar); }
+  if (m.state === 'failed') { bar.remove(); return; }
+  bar.textContent = m.state === 'installing' ? `新しい版 ${m.latest} に入れ替えています。終わると自動で開き直します…` : `新しい版 ${m.latest} をダウンロードしています… ${m.percent}%`;
+  bar.style.setProperty('--p', (m.percent ?? 0) + '%');
+}
+
 function renderUpdate() {
   const box = $('#navUpdate'), u = S.update ?? {};
   if (box) box.replaceChildren(u.state === 'available' ? el('a', { class: 'updateLink', href: u.url, target: '_blank', rel: 'noopener', title: 'ダウンロードのページを開きます' }, `🆕 新しい版 ${u.latest}`) : '');
