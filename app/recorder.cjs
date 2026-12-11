@@ -33,7 +33,6 @@ const PLAYER_RECT = `(() => {
 })()`;
 
 const LENGTHS = [30, 60, 120, 180, 300];
-const MAX_PRE = 60;   // 自動録画でギフトの前にさかのぼる最長の秒数（src/clips.mjs の CLIP_TIERS と合わせる）
 const stamp = d => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}`;
 
 class ViewerRecorder {
@@ -102,9 +101,10 @@ class ViewerRecorder {
   }
   // 自動録画がオンで視聴画面が開いていれば、直近の映像をため続ける
   #syncAuto() {
+    if (!this.clips) return;
     const on = !!this.clips?.prefs.auto && !!this.viewer && !this.viewer.isDestroyed();
     if (!on && !this.rec) { this.clips?.setRecorder({ ready: false }); return; }
-    this.#toRec({ cmd: 'auto', on, pre: MAX_PRE });
+    this.#toRec({ cmd: 'auto', on, pre: this.clips.maxPre });
     if (!on) this.clips?.setRecorder({ ready: false });
   }
   async #toRec(msg) {
@@ -144,7 +144,7 @@ class ViewerRecorder {
         if (!this.viewer || this.viewer.isDestroyed()) throw new Error('先に「視聴画面を開く」を押してください');
         const rec = await this.#recorder();
         rec.webContents.send('rec:cmd', { cmd, on: !!arg, seconds: this.prefs.length });
-        if (cmd === 'arm' && this.clips?.prefs.auto) rec.webContents.send('rec:cmd', { cmd: 'auto', on: true, pre: MAX_PRE });
+        if (cmd === 'arm' && this.clips?.prefs.auto) rec.webContents.send('rec:cmd', { cmd: 'auto', on: true, pre: this.clips.maxPre });
         return this.view();
       }
       case 'folder': await fs.promises.mkdir(this.dir, { recursive: true }); return shell.openPath(this.dir);

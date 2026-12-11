@@ -31,7 +31,7 @@ test('1つ5,000コイン以上は前後30秒、1万以上は前後1分。それ�
     t.engine.connect('streamer'); t.conn().emit('connected', {});
     t.conn().emit('event', 'gift', gift(5000));
     assert.equal(t.captures.length, 0, 'オフのときは録らない');
-    t.clips.setPrefs({ auto: true });
+    t.clips.setPrefs({ auto: true }); t.clips.setRecorder({ available: true, ready: false });
     t.conn().emit('event', 'gift', gift(5000));
     assert.equal(t.clips.missed, 1, '視聴画面が開いていないと録れない（ログで知らせる）');
     t.clips.setRecorder({ available: true, ready: true });
@@ -88,5 +88,34 @@ test('録っている途中で視聴画面が閉じられ、保存されなか�
     t.conn().emit('event', 'gift', gift(5000));
     t.clips.failed(t.captures[0].id);
     assert.equal(t.clips.active.size, 0); assert.equal(t.clips.open, null);
+  } finally { t.done(); }
+});
+
+test('録画用ウィンドウが「録れなかった」と知らせてきたら録画中から外し、配信後の確認を止めない', async () => {
+  const t = setup();
+  try {
+    t.clips.setPrefs({ auto: true }); t.clips.setRecorder({ available: true, ready: true });
+    t.engine.connect('streamer'); t.conn().emit('connected', {});
+    t.conn().emit('event', 'gift', gift(5000));
+    t.tick(200_000); t.conn().emit('event', 'gift', gift(5000));
+    const [a, b] = t.captures.map(c => c.id);
+    await t.clips.saved(a, Buffer.from('mp4'), 60);
+    t.engine.disconnect();
+    assert.equal(t.clips.review, false);
+    assert.equal(await t.clips.saved(b, Buffer.alloc(0), 0), null);   // 録れなかった
+    assert.equal(t.clips.active.size, 0);
+    assert.equal(t.clips.review, true, '録れた1本の確認が出る');
+    assert.equal(await t.clips.saved(b, Buffer.from('late'), 60), null, 'あきらめた後に届いた分は使わない');
+    assert.equal(t.clips.pending.length, 1);
+  } finally { t.done(); }
+});
+
+test('ブラウザで開いている（録画の仕組みが無い）ときは、高額ギフトが来ても何もしない', () => {
+  const t = setup();
+  try {
+    t.clips.setPrefs({ auto: true });
+    t.engine.connect('streamer'); t.conn().emit('connected', {});
+    t.conn().emit('event', 'gift', gift(10000));
+    assert.equal(t.clips.missed, 0); assert.equal(t.captures.length, 0);
   } finally { t.done(); }
 });

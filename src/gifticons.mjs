@@ -52,5 +52,3 @@ export function createGiftIconCache({ dir, resize = null, fetchImpl = globalThis
   };
 }
 
-/** 画像の URL を、小さな写しを返すこのアプリの URL にする（オーバーレイ・管理画面で使う） */
-export const iconPath = (url, size) => `/gift-icon?s=${size}&u=${encodeURIComponent(url)}`;

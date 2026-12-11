@@ -108,7 +108,6 @@ function changeTags(changes) {
   return changes.map(c => el('span', { class: 'tag changed', title: `${CHANGE_NAME[c.field]}が変わりました${changeText(c) ? '：' + changeText(c) : ''}` },
     '✏️ ', CHANGE_NAME[c.field], c.field === 'avatar' ? avatarChange(c) : c.field === 'bio' ? '' : ['：', changeText(c)]));
 }
-const TYPE_NAME = { gift: 'ギフト', like: 'いいね', follow: 'フォロー', share: 'シェア', chat: 'コメント', member: '入室' };
 const STATE_NAME = { idle: '未接続', connecting: '接続中…', live: '配信に接続中', reconnecting: '再接続中', error: 'エラー' };
 const OBS_NAME = { disconnected: '未接続', connecting: '接続中…', connected: '接続済み', error: 'エラー' };
 
@@ -995,7 +994,6 @@ function rosterInput(l, k) {
 const DAY_MS = 86400000;
 const dayStart = ms => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); };
 const daysSince = ms => (ms ? Math.round((dayStart(Date.now()) - dayStart(ms)) / DAY_MS) : null);
-const daysText = ms => (ms ? fmt(daysSince(ms)) + '日' : '—');
 const ymd = ms => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 const SRC_NAME = { auto: '配信の記録から自動', manual: '手で入力' };
 const FOLLOW_STATUS = { 0: 'フォローしていない', 1: 'フォロー中', 2: '相互フォロー' };

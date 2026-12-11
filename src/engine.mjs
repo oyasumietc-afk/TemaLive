@@ -423,6 +423,14 @@ export class Engine extends EventEmitter {
 
   // ---------- 受信処理 ----------
   /** 生の通知を受け取る。test=true はテスト送信。 */
+  // 名簿を更新する。ID・名前・アイコン・プロフィールが前と変わっていたら、最近の反応にさりげなく印を付ける
+  #touchListener(s, e, r) {
+    const changes = this.store.touchListener(s.account, e);
+    if (!changes.length) return;
+    r.changes = changes;
+    this.log('info', `✏️ ${r.nickname} さんの${changes.map(c => CHANGE_NAMES[c.field]).join('・')}が変わりました`);
+  }
+
   ingest(type, payload, { test = false, visitor: visitorOverride = null } = {}) {
     const e = normalize(type, payload);
     if (!e) return null;
@@ -449,8 +457,7 @@ export class Engine extends EventEmitter {
       const r = { type: 'emote', at: e.at, userId: e.userId, nickname: e.nickname, handle: e.handle, avatar: e.avatar, test, emotes: e.emotes };
       if (s.mode === 'live' && !test) {
         if (!this.store.recordEmotes(s.account, s.id, e, 'emote') && e.msgId) return null;   // 同じ通知の2回目
-        const changes = this.store.touchListener(s.account, e);
-        if (changes.length) r.changes = changes;
+        this.#touchListener(s, e, r);
       }
       const view = { ...r, sessionMode: s.mode };
       const feed = pushRecent(this.recent, view);
@@ -517,9 +524,7 @@ export class Engine extends EventEmitter {
     if (excluded) r.excluded = true;
     const countGift = counted && !excluded;
     if (s.mode === 'live' && !test) {
-      // ID・名前・アイコン・プロフィールが前と変わっていたら、最近の反応にさりげなく印を付ける
-      const changes = this.store.touchListener(s.account, e);
-      if (changes.length) { r.changes = changes; this.log('info', `✏️ ${r.nickname} さんの${changes.map(c => CHANGE_NAMES[c.field]).join('・')}が変わりました`); }
+      this.#touchListener(s, e, r);
       if (r.type === 'chat' && e.emotes?.length) this.store.recordEmotes(s.account, s.id, e, 'chat');
     }
     if (r.userId && ((r.type === 'gift' && countGift) || (r.type === 'like' && counted))) this.#bumpRanking(r);

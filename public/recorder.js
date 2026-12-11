@@ -45,7 +45,7 @@ const idle = () => !armed && !rec && !auto && !clips.size;
 
 function stop(reason = '') {
   if (!running) return;
-  for (const [id, k] of clips) { clearTimeout(k.timer); try { saveClipNow(id, k); } catch (e) { log('clip', e.message); } }
+  for (const [id, k] of clips) { clearTimeout(k.timer); saveClipNow(id, k).catch(e => clipFailed(id, e)); }
   clips.clear();
   running = false;
   clearInterval(rectTimer); clearInterval(stateTimer);
@@ -262,10 +262,15 @@ async function finishClip(id) {
   const k = clips.get(id); if (!k) return;
   await flush();
   clips.delete(id);
-  try { await saveClipNow(id, k); } finally { if (idle()) stop(); else report(); }
+  try { await saveClipNow(id, k); } catch (e) { clipFailed(id, e); } finally { if (idle()) stop(); else report(); }
+}
+// 録れなかったことを本体に知らせる（知らせないと「録画中」のまま残り、配信後の確認が出なくなる）
+function clipFailed(id, e) {
+  log('clip', e?.message);
+  host.save('clip', 0, new Uint8Array(0), id).catch(() => {});
 }
 // たまっている分のうち [from, to] をMP4にして渡す（from より前で一番近いキーフレームから）
-function saveClipNow(id, k) {
+async function saveClipNow(id, k) {
   let from = null;
   for (const c of V) { if (c.type !== 'key') continue; if (from == null || c.ts <= k.from) from = c.ts; if (c.ts > k.from) break; }
   if (from == null) throw new Error('録画がたまっていません');
@@ -299,7 +304,7 @@ async function onCommand(msg) {
       return report();
     }
     if (cmd === 'clip') {
-      if (!running) throw new Error('視聴画面を取り込んでいないので自動録画できませんでした');
+      if (!running) return clipFailed(msg.id, new Error('視聴画面を取り込んでいません'));
       clip(msg.id, msg.pre, msg.post);
       return report();
     }

@@ -33,6 +33,7 @@ export class GiftClips extends EventEmitter {
     this.prefs = { auto: saved.auto === true };
     // 確認待ちの一覧（アプリを閉じても残る）。ファイルが消えていたものは除く
     this.pending = (Array.isArray(saved.pending) ? saved.pending : []).filter(p => p && PENDING_NAME.test(p.file) && existsSync(join(this.pendingDir, p.file)));
+    this.maxPre = MAX_PRE;    // 録画の仕組みが、直近を何秒ためておけばよいか
     this.available = false;   // 録画の仕組みがある（アプリ版）
     this.ready = false;       // 視聴画面を取り込んでいて、すぐ録れる
     this.open = null;         // いま録っている（後ろの時間を待っている）1本 { id, start, end, gifts }
@@ -65,15 +66,16 @@ export class GiftClips extends EventEmitter {
   }
   /** 録画の仕組み（アプリ版の視聴画面）の状態 */
   setRecorder({ available, ready }) {
-    const was = this.ready;
     if (typeof available === 'boolean') this.available = available;
     if (typeof ready === 'boolean') this.ready = ready;
-    // 録っている途中で取り込みが止まった：少し待っても保存されなかった分はあきらめる
-    if (was && !this.ready && this.active.size) {
-      clearTimeout(this.giveUp);
-      this.giveUp = setTimeout(() => { for (const id of [...this.active.keys()]) this.failed(id); }, 8000);
-    }
     this.#emit();
+  }
+  // 録り終わるはずの時刻を30秒過ぎても届かなければあきらめる（取り込みが途中で止まったときなど）。
+  // 「録画中」のまま残ると、配信後の確認がいつまでも出ないため
+  #deadline(c) {
+    clearTimeout(c.timer);
+    c.timer = setTimeout(() => this.failed(c.id), Math.max(0, c.end - this.now()) + 30000);
+    c.timer.unref?.();
   }
 
   onGift(e) {
@@ -82,6 +84,7 @@ export class GiftClips extends EventEmitter {
     if (!tier) return;
     const gift = { at: e.at ?? this.now(), nickname: e.nickname ?? '', giftName: e.giftLabel || e.giftName || 'ギフト', unitCoins: e.unitCoins ?? 0, count: e.count ?? 1, coins: e.coins ?? 0, test: !!e.test };
     if (!this.ready) {
+      if (!this.available) return;   // 録画の仕組みが無い（ブラウザで開いている）ときは何もしない
       this.missed++;
       this.engine.log('warn', `🎬 ${gift.nickname} さんの ${gift.giftName}（${gift.unitCoins.toLocaleString()}コイン）を自動で録画できませんでした。「ギフト演出の録画」で視聴画面を開いておいてください`);
       this.#emit();
@@ -97,6 +100,7 @@ export class GiftClips extends EventEmitter {
       this.open = { id: randomUUID(), start: t - tier.pre * 1000, end: t + tier.post * 1000, gifts: [gift] };
       this.active.set(this.open.id, this.open);
     }
+    this.#deadline(this.open);
     this.engine.log('info', `🎬 ${gift.nickname} さんの ${gift.giftName}（${gift.unitCoins.toLocaleString()}コイン）を自動で録画しています（前後${tier.pre}秒）`);
     this.emit('capture', { id: this.open.id, pre: tier.pre, post: tier.post });
     this.#emit();
@@ -104,13 +108,21 @@ export class GiftClips extends EventEmitter {
 
   /** 録画用ウィンドウが切り出した動画を受け取って、確認待ちにする */
   async saved(id, buf, seconds) {
+    if (!buf?.length) { this.failed(id); return null; }   // 録画用ウィンドウが「録れなかった」と知らせてきた
     const c = this.active.get(id);
+    if (!c) return null;   // あきらめた後に届いた
+    clearTimeout(c.timer);
     this.active.delete(id);
     if (this.open?.id === id) this.open = null;
-    if (!c || !buf?.length) { this.#after(); return null; }
-    mkdirSync(this.pendingDir, { recursive: true });
     const file = `clip-${id}.mp4`;
-    await writeFile(join(this.pendingDir, file), buf);
+    try {
+      mkdirSync(this.pendingDir, { recursive: true });
+      await writeFile(join(this.pendingDir, file), buf);
+    } catch (err) {
+      this.engine.log('error', `🎬 高額ギフトの録画を書き込めませんでした：${err.message}`);
+      this.#after();
+      return null;
+    }
     this.pending.push({ id, file, at: c.gifts[0].at, seconds: Math.round(seconds ?? 0), size: buf.length, gifts: c.gifts });
     this.#save();
     this.engine.log('info', `🎬 高額ギフトの録画（${Math.round(seconds ?? 0)}秒）ができました。配信が終わったら保存するか確かめます`);
@@ -118,7 +130,10 @@ export class GiftClips extends EventEmitter {
     return file;
   }
   failed(id) {
-    if (!this.active.delete(id)) return;
+    const c = this.active.get(id);
+    if (!c) return;
+    clearTimeout(c.timer);
+    this.active.delete(id);
     if (this.open?.id === id) this.open = null;
     this.engine.log('warn', '🎬 高額ギフトの録画が途中で止まり、保存できませんでした（視聴画面が閉じられたなど）');
     this.#after();
@@ -132,32 +147,36 @@ export class GiftClips extends EventEmitter {
   /** 確認の画面を開く・閉じる（「あとで決める」） */
   setReview(on) { this.review = !!on && this.pending.length > 0; this.#emit(); return this.view(); }
 
-  #take(id) {
-    const i = this.pending.findIndex(p => p.id === id);
-    if (i < 0) throw Object.assign(new Error('その録画はもうありません'), { status: 404 });
-    const [p] = this.pending.splice(i, 1);
-    this.#save();
-    if (!this.pending.length) this.review = false;
+  #find(id) {
+    const p = this.pending.find(x => x.id === id);
+    if (!p) throw Object.assign(new Error('その録画はもうありません'), { status: 404 });
     return p;
   }
+  #drop(p) {
+    this.pending = this.pending.filter(x => x !== p);
+    this.#save();
+    if (!this.pending.length) this.review = false;
+  }
   async keep(id) {
-    const p = this.#take(id);
+    const p = this.#find(id);
     const g = p.gifts.reduce((a, b) => (b.unitCoins > a.unitCoins ? b : a), p.gifts[0]);
     mkdirSync(this.dir, { recursive: true });
     let name = `高額ギフト_${stamp(new Date(p.at))}_${safePart(g.nickname) || 'リスナー'}_${safePart(g.giftName) || 'ギフト'}.mp4`;
     for (let n = 2; existsSync(join(this.dir, name)); n++) name = name.replace(/(?:_\d+)?\.mp4$/, `_${n}.mp4`);
     const file = join(this.dir, name);
-    await rename(join(this.pendingDir, p.file), file);
+    await rename(join(this.pendingDir, p.file), file);   // 動かせなかったときは確認待ちに残す
+    this.#drop(p);
     this.engine.log('info', `🎬 録画を保存しました：${name}`);
     this.emit('kept', { name, file, at: Date.now(), seconds: p.seconds, size: p.size });
     this.#emit();
     return { name, file };
   }
   async discard(id) {
-    const p = this.#take(id);
+    const p = this.#find(id);
+    this.#drop(p);
     await unlink(join(this.pendingDir, p.file)).catch(() => {});
     this.#emit();
     return true;
   }
-  close() { clearTimeout(this.giveUp); }
+  close() { for (const c of this.active.values()) clearTimeout(c.timer); }
 }
