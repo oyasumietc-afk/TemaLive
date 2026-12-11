@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' https: data:; media-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'">
+  <title>TemaLive</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div class="layout">
+    <nav id="nav">
+      <div class="brand">Live<span>Deck</span></div>
+      <button data-tab="live" class="active">📡 ライブ</button>
+      <button data-tab="goals">🎯 目標</button>
+      <button data-tab="triggers">⚡ トリガー</button>
+      <button data-tab="effects">🎁 ギフト演出</button>
+      <button data-tab="media">🎵 素材ファイル</button>
+      <button data-tab="history">📚 配信履歴</button>
+      <button data-tab="listeners">👥 リスナー</button>
+      <button data-tab="settings">⚙ 設定</button>
+      <div class="spacer"></div>
+      <div class="mini">
+        <span>TikTok <span id="navTiktok" class="pill">未接続</span></span>
+        <span>OBS <span id="navObs" class="pill">未接続</span></span>
+        <span id="navUpdate"></span>
+      </div>
+    </nav>
+    <main id="main"></main>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

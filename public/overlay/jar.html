@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>TemaLive ギフトの瓶</title>
+<style>
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+// 投げられたギフトの画像が容器の中に落ちて積み重なる演出。
+// ?shape=pot（壺）| bowl（金魚鉢）| jar（瓶）| tank（水槽）| none（容器なし・画面の下に積もる）
+// &overflow=0（あふれさせない。既定はいっぱいになると外へこぼれる）
+// &max=250（表示する最大個数。超えたら、こぼれたもの→古いものの順に消える）&size=1（大きさの倍率）
+// &only=Rose,5655（このギフトだけ入れる）&label=count|coins|none（合計の表示）&test=0（配信中のテスト送信を入れない）
+const q = new URLSearchParams(location.search);
+const SHAPES = ['pot', 'bowl', 'jar', 'tank', 'none'];
+const SHAPE = SHAPES.includes(q.get('shape')) ? q.get('shape') : 'pot';
+const OVERFLOW = q.get('overflow') !== '0';
+const MAX = Math.min(600, Math.max(10, Number(q.get('max')) || 250));
+const SIZE = Math.min(4, Math.max(0.3, Number(q.get('size')) || 1));
+const ONLY = (q.get('only') ?? '').split(/[,、]/).map(s => s.trim().toLowerCase()).filter(Boolean);
+const LABEL = ['count', 'coins'].includes(q.get('label')) ? q.get('label') : 'none';
+const SHOW_TEST = q.get('test') !== '0';
+
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1;
+let V = null;           // 容器 { top, bot, cx, w(y)=その高さでの内側の半分の幅, mouth, water, outline, segs }
+const T = 3.5;          // 壁の厚みの半分
+const bodies = [];      // { x, y, px, py, r, a, img, name, color, coins, born, dying, out }
+const queue = [];       // まだ落としていないギフト
+let total = { count: 0, coins: 0 };
+
+// ---------- 容器の形 ----------
+const corner = (y, hw, cr, bot) => (y < bot - cr ? hw : hw - cr + Math.sqrt(Math.max(0, cr * cr - (y - (bot - cr)) ** 2)));
+function profile() {
+  const pad = Math.max(8, Math.min(W, H) * 0.03), cx = W / 2, bot = H - pad;
+  if (SHAPE === 'pot') {
+    // 壺：反った口、細い首、丸くふくらんだ胴、少しすぼまった底
+    const top = Math.max(H * 0.1, bot - W * 1.05), bw = Math.min(W * 0.4, (bot - top) * 0.46), nw = bw * 0.44, fw = bw * 0.58;
+    const lipH = Math.max(10, (bot - top) * 0.03), flare = nw * 0.3, neckEnd = top + (bot - top) * 0.11, peak = 0.42;
+    return { top, bot, cx, mouth: nw, water: null, w: y => {
+      if (y < top + lipH) return nw + flare * (1 - (y - top) / lipH) ** 1.5;
+      if (y < neckEnd) return nw;
+      const s = Math.min(1, (y - neckEnd) / (bot - neckEnd));
+      // 肩は丸く張り出し、胴のいちばん太いところから底へ丸くすぼまる
+      return s < peak ? nw + (bw - nw) * Math.sqrt(1 - (1 - s / peak) ** 2) : fw + (bw - fw) * Math.sqrt(Math.max(0, 1 - ((s - peak) / (1 - peak)) ** 2));
+    } };
+  }
+  if (SHAPE === 'bowl') {
+    // 金魚鉢：丸い鉢の上を広く切り取った形
+    const R = Math.min(W * 0.38, (bot - H * 0.1) / 1.8), m = R * 0.62, cy = bot - R * 0.94, rim = cy - Math.sqrt(R * R - m * m), lipH = 10;
+    const top = rim - lipH;
+    return { top, bot, cx, mouth: m, water: rim + R * 0.1, w: y => (y < rim ? m + R * 0.07 * (1 - (y - top) / lipH) : Math.sqrt(Math.max(0, R * R - (y - cy) ** 2))) };
+  }
+  if (SHAPE === 'jar') {
+    const top = H * 0.1, fw = W * 0.38, nw = fw * 0.32, s0 = top + Math.min(H * 0.1, fw * 0.3), s1 = s0 + Math.min(H * 0.12, fw * 0.4), cr = Math.min(60, fw * 0.35);
+    return { top, bot, cx, mouth: nw, water: null, w: y => (y < s0 ? nw : y < s1 ? nw + (fw - nw) * (0.5 - 0.5 * Math.cos((y - s0) / (s1 - s0) * Math.PI)) : corner(y, fw, cr, bot)) };
+  }
+  if (SHAPE === 'tank') {
+    const top = H * 0.12, hw = W * 0.42;
+    return { top, bot, cx, mouth: hw, water: top + 18, w: y => corner(y, hw, 12, bot) };
+  }
+  return { top: -1e9, bot: H, cx, mouth: W / 2, water: null, w: () => W / 2 };
+}
+function layout() {
+  DPR = window.devicePixelRatio || 1;
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  V = profile();
+  V.outline = []; V.segs = [];
+  if (SHAPE === 'none') return;
+  // 左のふち → 底 → 右のふち の折れ線を壁にする
+  const left = [];
+  for (let y = V.top; y < V.bot; y += 4) left.push([V.cx - V.w(y), y]);
+  left.push([V.cx - V.w(V.bot), V.bot]);
+  V.outline = [...left, ...left.slice().reverse().map(([x, y]) => [2 * V.cx - x, y])];
+  const add = (a, b) => { const dx = b[0] - a[0], dy = b[1] - a[1]; V.segs.push({ ax: a[0], ay: a[1], dx, dy, len2: dx * dx + dy * dy || 1 }); };
+  for (let i = 1; i < V.outline.length; i++) add(V.outline[i - 1], V.outline[i]);
+  if (!OVERFLOW) { // あふれさせないときは、ふちの上に見えない壁を立てる
+    const l = V.outline[0], r = V.outline[V.outline.length - 1];
+    add(l, [l[0], -4000]); add(r, [r[0], -4000]);
+  }
+  // 壁も近いところだけ調べられるように、升目に分けて覚えておく
+  V.cell = cellSize(); V.grid = new Map();
+  V.segs.forEach((s, i) => {
+    const pad = baseR() * 4 + T;
+    const x0 = Math.floor((Math.min(s.ax, s.ax + s.dx) - pad) / V.cell), x1 = Math.floor((Math.max(s.ax, s.ax + s.dx) + pad) / V.cell);
+    const y0 = Math.floor((Math.min(s.ay, s.ay + s.dy) - pad) / V.cell), y1 = Math.floor((Math.max(s.ay, s.ay + s.dy) + pad) / V.cell);
+    for (let gx = x0; gx <= x1; gx++) for (let gy = Math.max(y0, -200); gy <= y1; gy++) {
+      const k = gx + ',' + gy; (V.grid.get(k) ?? V.grid.set(k, []).get(k)).push(i);
+    }
+  });
+}
+const baseR = () => Math.max(8, Math.min(W, H) * 0.035) * SIZE;
+const cellSize = () => baseR() * 3.2;
+const radiusFor = coins => baseR() * (1 + 0.45 * Math.log10(Math.max(1, coins)));
+// 大きさが変わったら容器を作り直し、中身も並べ直す
+let resizeTimer = 0;
+window.addEventListener('resize', () => { layout(); clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (typeof reload === 'function') reload(); }, 200); });
+layout();
+
+// ---------- 画像 ----------
+const images = new Map();
+function imageFor(url) {
+  if (!url || !/^https:\/\//.test(url)) return null;
+  if (!images.has(url)) {
+    const img = new Image();
+    img.referrerPolicy = 'no-referrer';
+    img.onerror = () => { img.failed = true; };
+    img.src = url;
+    images.set(url, img);
+  }
+  return images.get(url);
+}
+const PALETTE = ['#ff6b9a', '#ffb347', '#7bdff2', '#b8f2a1', '#c3a6ff', '#ffd166', '#f78fb3'];
+const colorFor = name => PALETTE[[...String(name)].reduce((h, c) => (h * 31 + c.codePointAt(0)) >>> 0, 7) % PALETTE.length];
+const nameOf = item => item.giftLabel || item.giftName || '?';
+
+function makeBody(item, x, y) {
+  const r = radiusFor(item.unitCoins);
+  return { x, y, px: x + (Math.random() - 0.5) * 3, py: y, r, a: Math.random() * Math.PI * 2, img: imageFor(item.icon), name: nameOf(item), color: colorFor(item.giftName || item.giftId),
+    coins: item.unitCoins || 0, born: performance.now(), dying: 0, out: false };
+}
+const spawnX = r => V.cx + (Math.random() * 2 - 1) * Math.max(0, V.mouth - T - r) * 0.8;
+
+// ---------- 物理（位置ベースの簡単な計算） ----------
+const G = 2200, DT = 1 / 120, REST = 0.35, SLIP = 0.995;
+// 壁にぶつかったら少し弾ませる（転がる向きの速さはほとんど残す）
+function bounce(b, nx, ny) {
+  let vx = b.x - b.px, vy = b.y - b.py;
+  const vn = vx * nx + vy * ny;
+  if (vn >= 0) return;
+  const tx = vx - vn * nx, ty = vy - vn * ny;
+  vx = tx * SLIP - vn * nx * REST; vy = ty * SLIP - vn * ny * REST;
+  b.px = b.x - vx; b.py = b.y - vy;
+}
+function hitSeg(b, s) {
+  let t = ((b.x - s.ax) * s.dx + (b.y - s.ay) * s.dy) / s.len2; t = t < 0 ? 0 : t > 1 ? 1 : t;
+  let nx = b.x - (s.ax + s.dx * t), ny = b.y - (s.ay + s.dy * t);
+  const d2 = nx * nx + ny * ny, min = b.r + T;
+  if (d2 >= min * min) return;
+  let d = Math.sqrt(d2);
+  if (d < 1e-6) { // 壁の真上に来たら、来た側へ戻す
+    const side = Math.sign((b.px - s.ax) * -s.dy + (b.py - s.ay) * s.dx) || 1;
+    nx = -s.dy * side; ny = s.dx * side; d = 0;
+    const l = Math.hypot(nx, ny); nx /= l; ny /= l;
+  } else { nx /= d; ny /= d; }
+  b.x += nx * (min - d); b.y += ny * (min - d);
+  bounce(b, nx, ny);
+}
+function walls(b) {
+  if (V.segs.length) {
+    const gx = Math.floor(b.x / V.cell), gy = Math.floor(b.y / V.cell), list = V.grid.get(gx + ',' + gy);
+    if (list) for (const i of list) hitSeg(b, V.segs[i]);
+  }
+  if (b.y + b.r > H) { b.y = H - b.r; bounce(b, 0, -1); b.px = b.x - (b.x - b.px) * 0.9; } // 画面の下が床（すべって画面の外へ行きすぎないよう摩擦をつける）
+}
+function step() {
+  for (const b of bodies) {
+    let vx = (b.x - b.px) * 0.999, vy = (b.y - b.py) * 0.999;
+    // 速すぎると壁を通り抜けるので抑える
+    const lim = (b.r + T) * 0.8, sp = Math.hypot(vx, vy);
+    if (sp > lim) { vx *= lim / sp; vy *= lim / sp; }
+    b.px = b.x; b.py = b.y;
+    b.x += vx; b.y += vy + G * DT * DT;
+    b.a += vx / b.r; // 横に動いた分だけ回す（コロコロ転がる）
+  }
+  const cell = cellSize(), grid = new Map();
+  for (let i = 0; i < bodies.length; i++) {
+    const b = bodies[i], k = Math.floor(b.x / cell) + ',' + Math.floor(b.y / cell);
+    (grid.get(k) ?? grid.set(k, []).get(k)).push(i);
+  }
+  for (let it = 0; it < 3; it++) {
+    for (let i = 0; i < bodies.length; i++) {
+      const a = bodies[i], gx = Math.floor(a.x / cell), gy = Math.floor(a.y / cell);
+      for (let ox = -1; ox <= 1; ox++) for (let oy = -1; oy <= 1; oy++) {
+        const list = grid.get((gx + ox) + ',' + (gy + oy)); if (!list) continue;
+        for (const j of list) {
+          if (j <= i) continue;
+          const b = bodies[j], dx = b.x - a.x, dy = b.y - a.y, min = a.r + b.r, d2 = dx * dx + dy * dy;
+          if (d2 >= min * min || d2 === 0) continue;
+          const d = Math.sqrt(d2), push = (min - d) / d, ma = a.r * a.r, mb = b.r * b.r, t = ma + mb;
+          a.x -= dx * push * (mb / t); a.y -= dy * push * (mb / t);
+          b.x += dx * push * (ma / t); b.y += dy * push * (ma / t);
+        }
+      }
+    }
+    for (const b of bodies) walls(b);
+  }
+}
+// 容器の外にこぼれたか
+function isOut(b) {
+  if (SHAPE === 'none') return false;
+  if (b.y < V.top) return false;
+  return b.y > V.bot + T || Math.abs(b.x - V.cx) > V.w(b.y);
+}
+// 高いギフトが落ちたら中身を跳ねさせる
+function shake(coins) {
+  const power = Math.min(1, Math.log10(Math.max(1, coins)) / 4);
+  for (const b of bodies) {
+    if (b.dying) continue;
+    b.py = b.y + b.r * (0.15 + Math.random() * 0.35) * power;
+    b.px = b.x + (Math.random() - 0.5) * b.r * 0.4 * power;
+  }
+}
+
+// ---------- 追加と削除 ----------
+function accepts(item) {
+  if (!ONLY.length) return true;
+  const keys = [item.giftName, item.giftLabel, item.giftId].map(v => String(v ?? '').toLowerCase()).filter(Boolean);
+  return ONLY.some(k => keys.includes(k));
+}
+function enqueue(item, n) {
+  if (!accepts(item)) return;
+  total.count += n; total.coins += (item.unitCoins || 0) * n;
+  for (let i = 0; i < Math.min(n, MAX); i++) queue.push(item);
+  if (queue.length > MAX) queue.splice(0, queue.length - MAX);
+}
+// 多すぎたら、こぼれたもの → 古いもの の順に消す
+function trim() {
+  const alive = bodies.filter(b => !b.dying);
+  let excess = alive.length - MAX;
+  if (excess <= 0) return;
+  const order = [...alive.filter(b => b.out), ...alive.filter(b => !b.out)];
+  for (let i = 0; i < excess; i++) order[i].dying = performance.now();
+}
+
+// 記録から作り直す：下から詰めて並べ、見えないところで落ち着かせてから表示する
+async function reload() {
+  let data;
+  try { data = await fetch('/api/jar', { cache: 'no-store' }).then(r => r.json()); } catch { return; }
+  bodies.length = 0; queue.length = 0; total = { count: 0, coins: 0 };
+  const items = [];
+  for (const it of data.items ?? []) {
+    if (!accepts(it)) continue;
+    total.count += it.count; total.coins += it.unitCoins * it.count;
+    for (let i = 0; i < Math.min(it.count, MAX); i++) items.push(it);
+  }
+  const keep = items.slice(-MAX);
+  const floorY = SHAPE === 'none' ? H : V.bot - T;
+  let y = floorY, rowH = 0, x = null, above = Math.min(V.top, H);
+  // 入りきらない分は、こぼれたものとして容器の左右の床に置く（置き場所も無ければ表示しない）
+  let base = 0; // 容器の下半分でいちばん張り出しているところより外側に置く
+  if (SHAPE !== 'none') for (let yy = Math.max(V.top, H * 0.6); yy <= V.bot; yy += 4) base = Math.max(base, V.w(yy) + T * 2 + 2);
+  const spill = { L: { x: V.cx - base, y: H, row: 0, dir: -1 }, R: { x: V.cx + base, y: H, row: 0, dir: 1 } };
+  let side = 'L';
+  const placeSpilled = b => {
+    for (let tries = 0; tries < 2; tries++, side = side === 'L' ? 'R' : 'L') {
+      const s = spill[side];
+      if (s.dir < 0 ? s.x - b.r * 2 < 0 : s.x + b.r * 2 > W) { s.y -= s.row || b.r * 2; s.row = 0; s.x = V.cx + s.dir * base; }
+      if (s.y - b.r * 2 < H * 0.7 || (s.dir < 0 ? s.x - b.r * 2 < 0 : s.x + b.r * 2 > W)) continue;
+      b.x = b.px = s.x + s.dir * b.r; b.y = b.py = s.y - b.r; s.x += s.dir * b.r * 2.05; s.row = Math.max(s.row, b.r * 2);
+      side = side === 'L' ? 'R' : 'L'; b.out = true; return true;
+    }
+    return false;
+  };
+  for (const it of keep) {
+    const b = makeBody(it, 0, 0);
+    let placed = true;
+    for (;;) {
+      const mid = y - Math.max(rowH, b.r * 2) / 2;
+      // 並べた後に落ち着かせると隙間が詰まるので、ふちより少し上まで積んでおく（はみ出た分は自然にこぼれる）
+      if (SHAPE !== 'none' && mid - b.r < V.top - (V.bot - V.top) * 0.2) {
+        if (OVERFLOW) placed = placeSpilled(b);
+        else { b.x = b.px = spawnX(b.r); b.y = b.py = above - b.r; above -= b.r * 2; } // あふれさせないときは口の上に積む
+        break;
+      }
+      const hw = (SHAPE === 'none' ? W / 2 : mid < V.top ? V.mouth : V.w(mid)) - T;
+      if (x === null) x = V.cx - hw;
+      if (x + b.r * 2 <= V.cx + hw) {
+        b.x = b.px = x + b.r + Math.random() * b.r * 0.3; b.y = b.py = y - b.r - Math.random() * b.r * 0.3;
+        x += b.r * 2.05; rowH = Math.max(rowH, b.r * 2); break;
+      }
+      y -= Math.max(rowH, b.r * 2); rowH = 0; x = null;
+    }
+    if (placed) bodies.push(b);
+  }
+  for (let i = 0; i < 480; i++) step();
+  for (let i = bodies.length - 1; i >= 0; i--) if (bodies[i].x < -bodies[i].r * 2 || bodies[i].x > W + bodies[i].r * 2) bodies.splice(i, 1);
+  for (const b of bodies) b.out = isOut(b);
+}
+
+// ---------- 描画 ----------
+function vesselPath(close) {
+  ctx.beginPath();
+  V.outline.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+  if (close) ctx.closePath();
+}
+function drawContainerBack() {
+  if (SHAPE === 'none') return;
+  ctx.save();
+  vesselPath(true);
+  const g = ctx.createLinearGradient(V.cx - V.mouth * 2, 0, V.cx + V.mouth * 2, 0);
+  g.addColorStop(0, 'rgba(255,255,255,0.10)'); g.addColorStop(0.5, 'rgba(255,255,255,0.04)'); g.addColorStop(1, 'rgba(255,255,255,0.09)');
+  ctx.fillStyle = g; ctx.fill();
+  if (V.water != null) { // 水
+    ctx.clip();
+    const wg = ctx.createLinearGradient(0, V.water, 0, V.bot);
+    wg.addColorStop(0, 'rgba(90,180,255,0.12)'); wg.addColorStop(1, 'rgba(40,110,220,0.30)');
+    ctx.fillStyle = wg; ctx.fillRect(0, V.water, W, V.bot - V.water + 4);
+    ctx.strokeStyle = 'rgba(200,235,255,0.6)'; ctx.lineWidth = 2; ctx.beginPath();
+    const t = performance.now() / 700;
+    for (let x = 0; x <= W; x += 8) ctx.lineTo(x, V.water + Math.sin(x / 30 + t) * 3);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawContainerFront() {
+  if (SHAPE === 'none') return;
+  // 明るい背景でも輪郭が見えるように薄い影をつける
+  ctx.save(); ctx.shadowColor = 'rgba(0,0,0,0.45)'; ctx.shadowBlur = 6;
+  vesselPath(false);
+  ctx.strokeStyle = SHAPE === 'tank' || SHAPE === 'bowl' ? 'rgba(220,240,255,0.85)' : 'rgba(255,255,255,0.78)';
+  ctx.lineWidth = T * 2 + 1; ctx.lineJoin = 'round'; ctx.lineCap = 'round'; ctx.stroke();
+  ctx.shadowBlur = 0;
+  // つやの線（胴の左側に沿わせる）
+  ctx.strokeStyle = 'rgba(255,255,255,0.32)'; ctx.lineWidth = Math.max(4, baseR() * 0.45); ctx.beginPath();
+  const y0 = V.top + (V.bot - V.top) * (SHAPE === 'tank' ? 0.15 : 0.32), y1 = V.top + (V.bot - V.top) * 0.82;
+  for (let y = y0; y <= y1; y += 6) { const x = V.cx - V.w(y) * 0.84; y === y0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); }
+  ctx.stroke();
+  // ふちの輪
+  const l = V.outline[0], r = V.outline[V.outline.length - 1];
+  ctx.fillStyle = SHAPE === 'tank' || SHAPE === 'bowl' ? 'rgba(220,240,255,0.9)' : 'rgba(255,255,255,0.88)';
+  ctx.beginPath(); ctx.roundRect(l[0] - 6, l[1] - 6, r[0] - l[0] + 12, 11, 5); ctx.fill();
+  ctx.restore();
+}
+const bubbles = [];
+function drawBubbles() {
+  if (V.water == null) return;
+  if (Math.random() < 0.12) { const y = V.bot - 10; bubbles.push({ x: V.cx + (Math.random() * 2 - 1) * V.w(y) * 0.8, y, r: 2 + Math.random() * 4 }); }
+  ctx.strokeStyle = 'rgba(230,248,255,0.7)'; ctx.lineWidth = 1.5;
+  for (const b of bubbles) { b.y -= 1.2; b.x += Math.sin(b.y / 15) * 0.4; ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2); ctx.stroke(); }
+  while (bubbles.length && bubbles[0].y < V.water + 6) bubbles.shift();
+}
+function drawBody(b, now) {
+  let scale = Math.min(1, (now - b.born) / 180);
+  if (b.dying) scale = Math.max(0, 1 - (now - b.dying) / 400);
+  if (scale <= 0) return;
+  ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(b.a); ctx.scale(scale, scale);
+  if (b.img && b.img.complete && b.img.naturalWidth && !b.img.failed) {
+    ctx.drawImage(b.img, -b.r, -b.r, b.r * 2, b.r * 2);
+  } else {
+    ctx.fillStyle = b.color; ctx.beginPath(); ctx.arc(0, 0, b.r, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.font = `bold ${Math.round(b.r)}px "Segoe UI", "Yu Gothic UI", sans-serif`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText([...b.name][0] ?? '?', 0, 1);
+  }
+  ctx.restore();
+}
+function drawLabel() {
+  if (LABEL === 'none') return;
+  const text = LABEL === 'coins' ? `${total.coins.toLocaleString('ja-JP')} コイン` : `🎁 ${total.count.toLocaleString('ja-JP')}`;
+  const y = SHAPE === 'none' || OVERFLOW ? 30 : Math.max(26, V.top - 26); // あふれると容器の上が埋まるので画面の上に出す
+  ctx.font = 'bold 26px "Segoe UI", "Yu Gothic UI", sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.lineWidth = 6; ctx.strokeStyle = 'rgba(0,0,0,0.55)'; ctx.strokeText(text, W / 2, y);
+  ctx.fillStyle = '#fff'; ctx.fillText(text, W / 2, y);
+}
+
+let lost = 0, lastSpawn = 0, acc = 0, lastT = performance.now(), lastOutCheck = 0;
+function frame(now) {
+  // 落とす：たまっているほど速く
+  const gap = queue.length > 40 ? 15 : queue.length > 10 ? 40 : 80;
+  for (let n = 0; n < 8 && queue.length && now - lastSpawn > gap; n++) {
+    const it = queue.shift();
+    const r = radiusFor(it.unitCoins);
+    const b = makeBody(it, SHAPE === 'none' ? r + Math.random() * (W - 2 * r) : spawnX(r), -r);
+    // 落とす場所に先に落ちたものがいたら、その上から落とす（重なって壁の外へはじかれないように）
+    for (const o of bodies) if (Math.abs(o.x - b.x) < o.r + r && o.y - o.r - r - 2 < b.y) b.y = o.y - o.r - r - 2;
+    b.py = b.y - 2; bodies.push(b); lastSpawn = Math.max(lastSpawn + gap, now - 300); trim();
+    if ((it.unitCoins || 0) >= 100) b.big = true;
+  }
+  // 描画が遅い環境でもスローモーションにならないよう、遅れた分の計算をまとめて行う（最大0.25秒分）
+  acc += Math.min(0.25, (now - lastT) / 1000); lastT = now;
+  while (acc >= DT * 2) { step(); acc -= DT * 2; }
+  // 高いギフトは、積もっているところに着いたときに中身を跳ねさせる
+  for (const b of bodies) if (b.big && b.y > V.top + b.r && Math.abs(b.y - b.py) < 2) { b.big = false; shake(b.coins); }
+  for (let i = bodies.length - 1; i >= 0; i--) {
+    const b = bodies[i];
+    if ((b.dying && now - b.dying > 400) || b.x < -b.r * 2 || b.x > W + b.r * 2) { if (!b.dying) lost++; bodies.splice(i, 1); } // 画面の外へ転がっていったものも消す
+  }
+  if (now - lastOutCheck > 500) { lastOutCheck = now; for (const b of bodies) b.out = isOut(b); trim(); }
+
+  ctx.clearRect(0, 0, W, H);
+  drawContainerBack(); drawBubbles();
+  for (const b of bodies) drawBody(b, now);
+  drawContainerFront(); drawLabel();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+const es = new EventSource('/events?role=jar');
+es.onmessage = ev => {
+  const m = JSON.parse(ev.data);
+  if (m.kind === 'hello' || m.kind === 'jarReload') reload();
+  else if (m.kind === 'event' && m.event?.type === 'gift') {
+    const e = m.event;
+    if (e.excluded || (e.test && e.sessionMode !== 'test' && !SHOW_TEST)) return;
+    enqueue({ giftId: e.giftId, giftName: e.giftName, giftLabel: e.giftLabel, unitCoins: e.unitCoins, icon: e.giftIcon }, e.count || 1);
+  }
+};
+</script>
+</body>
+</html>

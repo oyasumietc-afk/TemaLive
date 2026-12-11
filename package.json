@@ -1,0 +1,78 @@
+{
+  "name": "temalive",
+  "productName": "TemaLive",
+  "version": "0.9.0",
+  "private": true,
+  "type": "module",
+  "description": "TikTok LIVE の記録・目標・OBS連動ツール",
+  "author": "TemaLive contributors",
+  "license": "AGPL-3.0-only",
+  "main": "app/main.cjs",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "electron .",
+    "server": "node src/server.mjs",
+    "test": "node --test test/*.test.mjs",
+    "build:win": "electron-builder --win nsis --x64 --publish never",
+    "build:dir": "electron-builder --win --x64 --dir --publish never",
+    "prebuild:win": "node scripts/make-source-zip.mjs"
+  },
+  "dependencies": {
+    "mp4-muxer": "5.2.2",
+    "tiktok-live-connector": "2.5.0",
+    "ws": "8.23.1"
+  },
+  "devDependencies": {
+    "electron": "45.2.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "jp.livedeck.app",
+    "productName": "TemaLive",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "app/**",
+      "src/**",
+      "public/**",
+      "package.json",
+      "LICENSE",
+      "THIRD-PARTY-NOTICES.md",
+      "!**/*.test.mjs"
+    ],
+    "asar": true,
+    "extraResources": [
+      {
+        "from": "dist-source/TemaLive-source.zip",
+        "to": "TemaLive-source.zip"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "TemaLive-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "deleteAppDataOnUninstall": false
+    },
+    "publish": null,
+    "electronDist": "node_modules/electron/dist"
+  },
+  "homepage": "https://github.com/oyasumietc-afk/TemaLive",
+  "temalive": {
+    "updateRepo": "oyasumietc-afk/TemaLive"
+  }
+}

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>TemaLive アラート</title>
+<style>
+  html, body { margin: 0; width: 100vw; height: 100vh; background: transparent; overflow: hidden; font-family: "Segoe UI", "Yu Gothic UI", "Meiryo", sans-serif; }
+  .media { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: none; }
+  .media video, .media img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  #texts { position: fixed; left: 0; right: 0; top: 8%; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  .msg { display: flex; align-items: center; gap: 14px; background: rgba(20,16,32,.82); color: #fff; padding: 14px 28px; border-radius: 999px; font-size: 34px; font-weight: 800;
+    text-shadow: 0 2px 6px rgba(0,0,0,.5); box-shadow: 0 8px 30px rgba(0,0,0,.4); border: 3px solid #ff4f8b; animation: in .45s cubic-bezier(.2,1.4,.4,1); }
+  .msg img { width: 56px; height: 56px; border-radius: 50%; object-fit: cover; }
+  .msg.out { animation: out .4s ease forwards; }
+  @keyframes in { from { transform: translateY(-40px) scale(.7); opacity: 0; } }
+  @keyframes out { to { transform: translateY(-20px); opacity: 0; } }
+  #hint { position: fixed; left: 12px; bottom: 12px; color: #fff; background: rgba(0,0,0,.5); font-size: 14px; padding: 6px 10px; border-radius: 6px; }
+</style>
+</head>
+<body>
+<div id="texts"></div>
+<div id="hint">TemaLive アラート画面（この表示は数秒で消えます）</div>
+<script>
+setTimeout(() => document.getElementById('hint').remove(), 5000);
+const ended = playId => fetch('/api/overlay/ended', { method: 'POST', headers: { 'x-livedeck': '1', 'content-type': 'application/json' }, body: JSON.stringify({ playId }) }).catch(() => {});
+
+function showText(m) {
+  const box = document.createElement('div'); box.className = 'msg';
+  if (m.avatar && /^https:\/\//.test(m.avatar)) { const img = document.createElement('img'); img.src = m.avatar; img.referrerPolicy = 'no-referrer'; img.onerror = () => img.remove(); box.append(img); }
+  box.append(document.createTextNode(m.text));
+  document.getElementById('texts').append(box);
+  setTimeout(() => { box.classList.add('out'); setTimeout(() => box.remove(), 400); }, Math.max(1, m.duration) * 1000);
+}
+
+function playMedia(m) {
+  const wrap = document.createElement('div'); wrap.className = 'media';
+  const isImg = /\.(gif|png|webp|jpe?g)$/i.test(decodeURIComponent(m.url));
+  const isVideo = /\.(mp4|webm)$/i.test(decodeURIComponent(m.url));
+  let node, timer, done = false;
+  const finish = () => { if (done) return; done = true; clearTimeout(timer); wrap.remove(); ended(m.playId); };
+  if (isImg) { node = document.createElement('img'); node.src = m.url; timer = setTimeout(finish, (m.duration || 5) * 1000); }
+  else {
+    node = document.createElement(isVideo ? 'video' : 'audio');
+    node.src = m.url; node.volume = m.volume ?? 1; node.autoplay = true; node.playsInline = true;
+    node.onended = finish; node.onerror = finish;
+    if (m.duration > 0) timer = setTimeout(finish, m.duration * 1000);
+    node.play?.().catch(() => finish());
+  }
+  wrap.append(node); document.body.append(wrap);
+}
+
+function connect() {
+  const es = new EventSource('/events?role=alerts');
+  es.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.kind !== 'alert') return;
+    if (m.mode === 'text') showText(m);
+    if (m.mode === 'media') playMedia(m);
+  };
+}
+connect();
+</script>
+</body>
+</html>

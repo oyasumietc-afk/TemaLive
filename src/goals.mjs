@@ -1,0 +1,77 @@
+// 目標（ゴール）の進捗計算。数値はセッションの集計値から求める。
+import { randomUUID } from 'node:crypto';
+
+export const GOAL_METRICS = {
+  likes: 'いいね数', coins: 'コイン数', gifts: 'ギフト個数', follows: 'フォロー数', shares: 'シェア数',
+  comments: 'コメント数', joins: '入室数', gifters: 'ギフトをくれた人数', newcomers: '初見の人数', viewers: '同時視聴者数', gift: '特定ギフトの個数',
+};
+
+const clampInt = (v, min, max, d) => { const n = Math.floor(Number(v)); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d; };
+const str = (v, max) => String(v ?? '').slice(0, max);
+const color = (v, d) => (/^#[0-9a-fA-F]{6}$/.test(String(v)) ? String(v) : d);
+
+export function sanitizeGoal(g = {}) {
+  return {
+    id: /^[\w-]{1,40}$/.test(g.id ?? '') ? g.id : randomUUID(),
+    title: str(g.title, 40) || '目標',
+    metric: GOAL_METRICS[g.metric] ? g.metric : 'likes',
+    gift: str(g.gift, 200),
+    target: clampInt(g.target, 1, 1e12, 1000),
+    mode: ['once', 'step'].includes(g.mode) ? g.mode : 'once',
+    step: clampInt(g.step, 1, 1e12, clampInt(g.target, 1, 1e12, 1000)),
+    style: {
+      bar: color(g.style?.bar, '#ff4f8b'), bg: color(g.style?.bg, '#1d1a2b'), text: color(g.style?.text, '#ffffff'),
+      template: str(g.style?.template, 80) || '{title} {current} / {target}',
+      width: clampInt(g.style?.width, 200, 1920, 600),
+    },
+  };
+}
+
+/** "バラ, 5655" のような指定（名前・日本語の表示名・ギフトID、カンマ区切り）をギフトと照合 */
+export function giftMatches(spec, giftName, giftId, giftLabel) {
+  const keys = String(spec ?? '').split(/[,、]/).map(s => s.trim().toLowerCase()).filter(Boolean);
+  if (!keys.length) return true;
+  const name = String(giftName ?? '').toLowerCase(), gid = String(giftId ?? '');
+  const label = String(giftLabel ?? '').toLowerCase();
+  return keys.some(k => k === name || k === gid || (label && k === label));
+}
+
+export function metricValue(goal, c) {
+  if (goal.metric === 'gift') {
+    let sum = 0;
+    for (const g of Object.values(c.giftCounts ?? {})) if (giftMatches(goal.gift, g.name, g.id, g.label)) sum += g.count;
+    return sum;
+  }
+  return Number(c[goal.metric] ?? 0);
+}
+
+/** 状態 st = {offset, adjust, level} */
+export function progress(goal, counters, st = {}) {
+  const level = st.level ?? 0;
+  const raw = metricValue(goal, counters);
+  const current = Math.max(0, raw - (st.offset ?? 0) + (st.adjust ?? 0));
+  const target = goal.mode === 'step' ? goal.target + goal.step * level : goal.target;
+  return { current, target, level, reached: current >= target, pct: Math.min(100, Math.round((current / target) * 1000) / 10) };
+}
+
+/** step型の目標が到達したら次の段階へ進める。到達した段階の一覧を返す。 */
+export function advance(goal, counters, st) {
+  const hits = [];
+  if (goal.mode === 'once') {
+    const p = progress(goal, counters, st);
+    if (p.reached && !st.done) { st.done = true; hits.push(p.target); }
+    if (!p.reached) st.done = false;
+    return hits;
+  }
+  for (let i = 0; i < 20; i++) {
+    const p = progress(goal, counters, st);
+    if (!p.reached) break;
+    hits.push(p.target);
+    st.level = (st.level ?? 0) + 1;
+  }
+  return hits;
+}
+
+export function renderTemplate(template, vars) {
+  return String(template ?? '').replace(/\{(\w+)\}/g, (m, k) => (vars[k] ?? vars[k] === 0 ? String(vars[k]) : m));
+}

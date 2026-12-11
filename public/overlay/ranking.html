@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>TemaLive ランキング</title>
+<style>
+  html, body { margin: 0; background: transparent; overflow: hidden; font-family: "Segoe UI", "Yu Gothic UI", "Meiryo", sans-serif; }
+  #box { display: inline-flex; flex-direction: column; gap: 6px; padding: 12px 14px; min-width: 300px; background: rgba(20,16,32,.72); border-radius: 18px; color: #fff;
+    text-shadow: 0 1px 3px rgba(0,0,0,.6); box-shadow: 0 6px 20px rgba(0,0,0,.35); }
+  #title { font-weight: 800; font-size: 20px; color: #ffd1e1; margin-bottom: 2px; }
+  .row { display: grid; grid-template-columns: 34px 36px 1fr auto; align-items: center; gap: 10px; font-size: 20px; transition: transform .3s; }
+  .rank { font-weight: 900; text-align: center; font-size: 22px; }
+  .row:nth-child(2) .rank { color: #ffd54a; } .row:nth-child(3) .rank { color: #d7dde5; } .row:nth-child(4) .rank { color: #e0a36b; }
+  .row img, .row .noimg { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; background: rgba(255,255,255,.15); }
+  .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; font-weight: 700; }
+  .val { font-weight: 800; color: #ff8fb5; font-variant-numeric: tabular-nums; }
+  .empty { color: rgba(255,255,255,.6); font-size: 16px; }
+  .bump { animation: bump .5s ease; }
+  @keyframes bump { 40% { transform: scale(1.06); } }
+</style>
+</head>
+<body>
+<div id="box"><div id="title"></div><div id="rows"></div></div>
+<script>
+// ?by=coins（コイン）| likes（いいね）&max=5&title=…&hideEmpty=1
+const q = new URLSearchParams(location.search);
+const by = q.get('by') === 'likes' ? 'likes' : 'coins';
+const max = Math.min(20, Number(q.get('max')) || 5);
+const hideEmpty = q.get('hideEmpty') === '1';
+document.getElementById('title').textContent = q.get('title') ?? (by === 'likes' ? '❤️ いいねランキング' : '🎁 ギフトランキング');
+const rows = document.getElementById('rows'), box = document.getElementById('box');
+const fmt = n => Number(n ?? 0).toLocaleString('ja-JP');
+let last = new Map();
+function render(ranking) {
+  const list = (ranking?.[by] ?? []).slice(0, max);
+  box.style.display = hideEmpty && !list.length ? 'none' : '';
+  if (!list.length) { const d = document.createElement('div'); d.className = 'empty'; d.textContent = 'まだいません'; rows.replaceChildren(d); last = new Map(); return; }
+  const next = new Map();
+  rows.replaceChildren(...list.map((r, i) => {
+    const row = document.createElement('div'); row.className = 'row';
+    const rank = document.createElement('div'); rank.className = 'rank'; rank.textContent = i + 1;
+    let pic;
+    if (r.avatar && /^https:\/\//.test(r.avatar)) { pic = document.createElement('img'); pic.src = r.avatar; pic.referrerPolicy = 'no-referrer'; pic.onerror = () => { pic.style.visibility = 'hidden'; }; }
+    else { pic = document.createElement('div'); pic.className = 'noimg'; }
+    const name = document.createElement('div'); name.className = 'name'; name.textContent = r.nickname;
+    const val = document.createElement('div'); val.className = 'val'; val.textContent = fmt(r[by]);
+    row.append(rank, pic, name, val);
+    if (last.has(r.userId) && last.get(r.userId) !== r[by]) row.classList.add('bump');
+    next.set(r.userId, r[by]);
+    return row;
+  }));
+  last = next;
+}
+const es = new EventSource('/events?role=ranking');
+es.onmessage = ev => { const m = JSON.parse(ev.data); if (m.kind === 'hello' || m.kind === 'ranking') render(m.ranking); };
+</script>
+</body>
+</html>

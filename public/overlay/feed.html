@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>TemaLive 反応の流れ</title>
+<style>
+  html, body { margin: 0; background: transparent; overflow: hidden; font-family: "Segoe UI", "Yu Gothic UI", "Meiryo", sans-serif; }
+  #list { display: flex; flex-direction: column-reverse; gap: 8px; padding: 10px; height: 100vh; box-sizing: border-box; justify-content: flex-start; }
+  .row { display: flex; align-items: center; gap: 10px; background: rgba(20,16,32,.75); color: #fff; padding: 8px 14px; border-radius: 14px; font-size: 20px;
+    text-shadow: 0 1px 3px rgba(0,0,0,.6); animation: in .35s ease; max-width: 100%; }
+  .row img { width: 34px; height: 34px; border-radius: 50%; object-fit: cover; flex: none; }
+  .row b { color: #ffd1e1; white-space: nowrap; }
+  .row span { overflow: hidden; text-overflow: ellipsis; }
+  .row.gift { border-left: 5px solid #ff4f8b; }
+  .row.out { animation: out .5s ease forwards; }
+  @keyframes in { from { transform: translateX(-30px); opacity: 0; } }
+  @keyframes out { to { opacity: 0; transform: translateX(-30px); } }
+</style>
+</head>
+<body>
+<div id="list"></div>
+<script>
+// URLの ?types=gift,follow,chat&max=6&life=20 で表示を変えられます
+const q = new URLSearchParams(location.search);
+const types = new Set((q.get('types') || 'gift,follow,share,chat').split(','));
+const max = Number(q.get('max')) || 6, life = Number(q.get('life')) || 20;
+const list = document.getElementById('list');
+const ICON = { gift: '🎁', like: '❤️', follow: '➕', share: '🔁', chat: '💬', member: '👋' };
+function add(e) {
+  if (!types.has(e.type)) return;
+  const row = document.createElement('div'); row.className = 'row ' + e.type;
+  if (e.avatar && /^https:\/\//.test(e.avatar)) { const img = document.createElement('img'); img.src = e.avatar; img.referrerPolicy = 'no-referrer'; img.onerror = () => img.remove(); row.append(img); }
+  const who = document.createElement('b'); who.textContent = e.nickname;
+  const what = document.createElement('span');
+  what.textContent = ICON[e.type] + ' ' + (e.type === 'gift' ? `${e.giftLabel || e.giftName} ×${e.count}` : e.type === 'chat' ? e.comment : e.type === 'like' ? `いいね ×${e.count}` : { follow: 'フォローしました', share: 'シェアしました', member: '入室しました' }[e.type]);
+  row.append(who, what);
+  list.prepend(row);
+  while (list.children.length > max) list.lastElementChild.remove();
+  setTimeout(() => { row.classList.add('out'); setTimeout(() => row.remove(), 500); }, life * 1000);
+}
+const es = new EventSource('/events?role=feed');
+es.onmessage = ev => { const m = JSON.parse(ev.data); if (m.kind === 'event') add(m.event); };
+</script>
+</body>
+</html>
