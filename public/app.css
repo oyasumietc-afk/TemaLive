@@ -60,6 +60,10 @@ a.btn { color: var(--text); text-decoration: none; display: inline-block; }
 .stat .k { font-size: 12px; color: var(--muted); }
 .stat .v { font-size: 22px; font-weight: 800; font-variant-numeric: tabular-nums; }
 .stat.hl .v { color: var(--accent); }
+.stat[draggable] { cursor: grab; user-select: none; transition: opacity .15s; }
+.stat.dragging { opacity: .4; }
+.stat.dropBefore { box-shadow: inset 3px 0 0 var(--accent); }
+.stat.dropAfter { box-shadow: inset -3px 0 0 var(--accent); }
 
 .feed { max-height: 460px; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
 .feed .item { display: grid; grid-template-columns: 52px 28px 1fr auto; gap: 8px; align-items: center; padding: 5px 6px; border-radius: 6px; }
@@ -139,3 +143,41 @@ table.roster th, table.roster td.num, table.roster td.small { white-space: nowra
 table.roster td:nth-child(2) { min-width: 160px; }
 #updateBar { position: fixed; left: 50%; top: 12px; transform: translateX(-50%); z-index: 100; padding: 10px 18px; border-radius: 10px; font-weight: 600;
   background: linear-gradient(90deg, var(--accent) var(--p, 0%), var(--panel2) var(--p, 0%)); color: #fff; box-shadow: 0 4px 16px #0008; }
+
+/* スタンプ・名前などの変更 */
+.stamp { width: 22px; height: 22px; object-fit: contain; vertical-align: middle; }
+.stamp.none { display: inline-block; text-align: center; }
+.tag.scene.super { background: #4a2a5a; color: #e7b8ff; margin-left: 4px; }
+.tag.scene.fanclub { background: #2a3f5a; color: #a8d4ff; margin-left: 4px; }
+.tag.changed { background: #2f3a22; color: #c9e59a; margin-right: 6px; white-space: nowrap; }
+.tag.changed .avatar, .avChange .avatar { width: 18px; height: 18px; vertical-align: middle; }
+td.stamps { white-space: nowrap; }
+.stampN { display: inline-flex; align-items: center; gap: 1px; margin-right: 6px; }
+.stampGrid { display: flex; flex-wrap: wrap; gap: 10px; }
+.stampCell { display: flex; flex-direction: column; align-items: center; gap: 2px; min-width: 64px; padding: 6px; border-radius: 8px; background: var(--panel2); }
+.stampCell .stamp { width: 48px; height: 48px; }
+.stampCell .tag.scene { margin-left: 0; }
+
+/* 高額ギフトの自動録画 */
+.autoClip { margin-top: 12px; padding: 10px 12px; border-radius: 8px; background: var(--panel2); }
+#clipReview { position: fixed; inset: 0; background: #000a; z-index: 98; display: flex; align-items: center; justify-content: center; padding: 20px; }
+.clipBox { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; width: min(720px, 100%); max-height: 100%; overflow: auto; display: flex; flex-direction: column; gap: 8px; box-shadow: 0 12px 40px #000a; }
+.clipVideo { width: 100%; max-height: 52vh; background: #000; border-radius: 8px; }
+
+/* 説明書 */
+.pageTitle { align-items: center; margin-bottom: 4px; }
+.pageTitle h1 { margin-bottom: 8px; }
+.manualLink { white-space: nowrap; }
+.manualWrap { display: grid; grid-template-columns: 220px 1fr; gap: 16px; align-items: start; }
+.manualSide { position: sticky; top: 0; display: flex; flex-direction: column; gap: 8px; }
+.manualToc { display: flex; flex-direction: column; gap: 2px; }
+.manualToc a { color: var(--text); text-decoration: none; padding: 5px 8px; border-radius: 6px; font-size: 13px; }
+.manualToc a:hover { background: var(--panel2); }
+.manualSec { scroll-margin-top: 12px; line-height: 1.75; }
+.manualSec h3 { font-size: 14px; margin: 14px 0 4px; color: var(--accent2); }
+.manualSec p { margin: 4px 0; }
+.manualSec ul, .manualSec ol { margin: 4px 0; padding-left: 22px; }
+.manualSec.flash { outline: 2px solid var(--accent2); transition: outline-color 1.5s; }
+@media (max-width: 900px) { .manualWrap { grid-template-columns: 1fr; } .manualSide { position: static; } }
+.help a.more { color: var(--accent2); white-space: nowrap; text-decoration: none; }
+.help a.more:hover { text-decoration: underline; }

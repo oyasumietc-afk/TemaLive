@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { avatarKey } from './normalize.mjs';
 
 const SCHEMA_VERSION = 2;
 
@@ -63,11 +64,17 @@ export class Store {
     const lcols = new Set(this.db.prepare('PRAGMA table_info(listeners)').all().map(c => c.name));
     for (const [c, t] of [['follow_since', 'INTEGER'], ['follow_src', 'TEXT'], ['heart_since', 'INTEGER'], ['heart_src', 'TEXT'],
       ['member_level', 'INTEGER'], ['member_level_at', 'INTEGER'], ['member_level_src', 'TEXT'],
-      ['gifter_level', 'INTEGER'], ['gifter_level_at', 'INTEGER'], ['gifter_level_src', 'TEXT'], ['follow_status', 'INTEGER']]) {
+      ['gifter_level', 'INTEGER'], ['gifter_level_at', 'INTEGER'], ['gifter_level_src', 'TEXT'], ['follow_status', 'INTEGER'],
+      ['avatar_key', 'TEXT'], ['bio', 'TEXT']]) {
       if (!lcols.has(c)) this.db.exec(`ALTER TABLE listeners ADD COLUMN ${c} ${t}`);
     }
     this.db.exec(`CREATE TABLE IF NOT EXISTS level_log(account TEXT NOT NULL, user_id TEXT NOT NULL, kind TEXT NOT NULL, level INTEGER NOT NULL, at INTEGER NOT NULL, src TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS level_log_user ON level_log(account, user_id, kind, at);`);
+    // ID・名前・アイコン・プロフィールの変更の記録と、使ったスタンプの記録
+    this.db.exec(`CREATE TABLE IF NOT EXISTS profile_changes(account TEXT NOT NULL, user_id TEXT NOT NULL, at INTEGER NOT NULL, field TEXT NOT NULL, old TEXT, new TEXT);
+      CREATE INDEX IF NOT EXISTS profile_changes_user ON profile_changes(account, user_id, at);
+      CREATE TABLE IF NOT EXISTS emote_log(account TEXT NOT NULL, user_id TEXT NOT NULL, session INTEGER, at INTEGER NOT NULL, emote_id TEXT NOT NULL, scene TEXT, image TEXT, src TEXT, dedupe TEXT UNIQUE);
+      CREATE INDEX IF NOT EXISTS emote_log_user ON emote_log(account, user_id, emote_id);`);
     if (!lcols.has('follow_since')) this.backfillListenerDates();
     this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION};`);
     // 前回終了時に開いたままのセッションを閉じる
@@ -137,10 +144,50 @@ export class Store {
       FROM events e JOIN sessions s ON s.id=e.session LEFT JOIN listeners l ON l.account=s.account AND l.user_id=e.user_id
       WHERE e.session=? AND e.type='gift' AND e.random>0 ORDER BY e.at DESC, e.id DESC LIMIT 500`).all(sessionId);
   }
+  /** リスナーの記録を更新する。前と比べて ID・名前・アイコン・プロフィールが変わっていたら、その一覧を返す（記録もする） */
   touchListener(account, e) {
-    if (!e.userId) return;
-    this.q.upsertListener.run(account, e.userId, e.handle ?? '', e.nickname ?? '', e.avatar ?? null, e.at, e.at);
+    if (!e.userId) return [];
+    const changes = this.profileChanges(account, e);
+    const key = e.avatar ? avatarKey(e.avatar) : null;
+    this.q.upsertListener.run(account, e.userId, e.handle ?? '', e.nickBlank ? '' : e.nickname ?? '', e.avatar ?? null, e.at, e.at);
+    // アイコンの見分け用の名前とプロフィールの文は、届いたときだけ入れる（届かなかったときは前のまま）
+    if (key || e.bio) this.db.prepare('UPDATE listeners SET avatar_key=COALESCE(?,avatar_key), bio=COALESCE(?,bio) WHERE account=? AND user_id=?').run(key, e.bio || null, account, e.userId);
     this.autoListenerInfo(account, e);
+    return changes;
+  }
+  // 前の記録があって、両方に値があるときだけ比べる（届かなかった・前は記録していなかった、は変更とみなさない）
+  profileChanges(account, e) {
+    const row = this.db.prepare('SELECT handle, nickname, avatar, avatar_key, bio FROM listeners WHERE account=? AND user_id=?').get(account, e.userId);
+    if (!row) return [];
+    const ch = [];
+    if (e.handle && row.handle && e.handle !== row.handle) ch.push({ field: 'handle', old: row.handle, new: e.handle });
+    if (!e.nickBlank && e.nickname && row.nickname && row.nickname !== row.handle && e.nickname !== row.nickname) ch.push({ field: 'nickname', old: row.nickname, new: e.nickname });
+    const key = e.avatar ? avatarKey(e.avatar) : null;
+    if (key && row.avatar_key && key !== row.avatar_key) ch.push({ field: 'avatar', old: row.avatar, new: e.avatar });
+    if (e.bio && row.bio && e.bio !== row.bio) ch.push({ field: 'bio', old: row.bio, new: e.bio });
+    for (const c of ch) this.db.prepare('INSERT INTO profile_changes(account,user_id,at,field,old,new) VALUES(?,?,?,?,?,?)').run(account, e.userId, e.at, c.field, c.old, c.new);
+    return ch;
+  }
+  /** 使ったスタンプを記録する。同じ通知を2回受け取っても1回だけ。新しく記録したものがあれば true */
+  recordEmotes(account, sessionId, e, src) {
+    let added = false;
+    (e.emotes ?? []).forEach((m, i) => {
+      const r = this.db.prepare('INSERT OR IGNORE INTO emote_log(account,user_id,session,at,emote_id,scene,image,src,dedupe) VALUES(?,?,?,?,?,?,?,?,?)')
+        .run(account, e.userId, sessionId, e.at, m.id, m.scene, m.image, src, e.msgId ? `${src}:${e.msgId}:${i}` : null);
+      if (r.changes) added = true;
+    });
+    return added;
+  }
+  /** よく使うスタンプ（多い順）。userIds を渡すと、その人たちの分をまとめて { userId: [...] } で返す */
+  topEmotes(account, userIds, limit = 3) {
+    const out = {};
+    for (let i = 0; i < userIds.length; i += 500) {
+      const ids = userIds.slice(i, i + 500);
+      const rows = this.db.prepare(`SELECT user_id AS userId, emote_id AS id, MAX(scene) AS scene, MAX(image) AS image, COUNT(*) AS n FROM emote_log
+        WHERE account=? AND user_id IN (${ids.map(() => '?').join(',')}) GROUP BY user_id, emote_id ORDER BY n DESC, MAX(at) DESC`).all(account, ...ids);
+      for (const r of rows) { const a = (out[r.userId] ??= []); if (a.length < limit) a.push({ id: r.id, scene: r.scene, image: r.image, n: r.n }); }
+    }
+    return out;
   }
 
   /** 受信データから分かるリスナー情報を記録する。日付は空のときだけ入れ、手で入れた値は上書きしない */
@@ -234,11 +281,12 @@ export class Store {
 
   listListeners({ account = '', q = '', sort = 'coins', limit = 100, offset = 0 } = {}) {
     const sorts = { coins: 'coins DESC', likes: 'likes DESC', gifts: 'gifts DESC', comments: 'comments DESC', sessions: 'sessions DESC', last: 'l.last_seen DESC', first: 'l.first_seen DESC',
-      follow: 'l.follow_since IS NULL, l.follow_since ASC', heart: 'l.heart_since IS NULL, l.heart_since ASC', member: 'COALESCE(l.member_level,0) DESC', gifter: 'COALESCE(l.gifter_level,0) DESC' };
+      follow: 'l.follow_since IS NULL, l.follow_since ASC', heart: 'l.heart_since IS NULL, l.heart_since ASC', member: 'COALESCE(l.member_level,0) DESC', gifter: 'COALESCE(l.gifter_level,0) DESC', emotes: 'emotes DESC' };
     const order = sorts[sort] ?? sorts.coins;
     const like = `%${String(q).replace(/[%_]/g, m => '\\' + m)}%`;
     return this.db.prepare(`SELECT l.*, COALESCE(a.coins,0) AS coins, COALESCE(a.gifts,0) AS gifts, COALESCE(a.likes,0) AS likes,
-        COALESCE(a.comments,0) AS comments, COALESCE(a.sessions,0) AS sessions
+        COALESCE(a.comments,0) AS comments, COALESCE(a.sessions,0) AS sessions,
+        (SELECT COUNT(*) FROM emote_log m WHERE m.account=l.account AND m.user_id=l.user_id) AS emotes
       FROM listeners l LEFT JOIN (
         SELECT e.user_id, s.account,
           SUM(CASE WHEN ${GIFT} THEN e.coins ELSE 0 END) AS coins, SUM(CASE WHEN ${GIFT} THEN e.count ELSE 0 END) AS gifts,
@@ -262,7 +310,9 @@ export class Store {
       ${base} AND e.type='gift' GROUP BY e.gift_id ORDER BY coins DESC`).all(account, userId);
     const recent = this.db.prepare(`SELECT e.* ${base} AND e.type IN ('gift','chat','follow','share') ORDER BY e.at DESC LIMIT 100`).all(account, userId);
     const levels = this.db.prepare('SELECT kind, level, at, src FROM level_log WHERE account=? AND user_id=? ORDER BY at DESC LIMIT 100').all(account, userId);
-    return { profile, totals, perSession, gifts, recent, levels };
+    const changes = this.db.prepare('SELECT at, field, old, new FROM profile_changes WHERE account=? AND user_id=? ORDER BY at DESC LIMIT 100').all(account, userId);
+    const emotes = this.topEmotes(account, [userId], 100)[userId] ?? [];
+    return { profile, totals, perSession, gifts, recent, levels, changes, emotes };
   }
 
   /**
@@ -318,8 +368,9 @@ export class Store {
   giftIconByName(name) { return this.db.prepare('SELECT * FROM gift_icons WHERE lower(name)=lower(?) ORDER BY updated DESC LIMIT 1').get(String(name ?? '')) ?? null; }
   /** 瓶の演出に入れるギフト（数える対象のみ。since 以降。新しい順に limit 件を古い順で返す） */
   jarItems(sessionId, { since = 0, limit = 1000 } = {}) {
-    return this.db.prepare(`SELECT * FROM (SELECT e.at, e.gift_id AS giftId, e.gift_name AS giftName, ld_label(e.gift_id, e.gift_name) AS giftLabel, e.unit_coins AS unitCoins, e.count, i.url AS icon
-        FROM events e JOIN sessions s ON s.id=e.session LEFT JOIN gift_icons i ON i.gift_id=e.gift_id
+    return this.db.prepare(`SELECT * FROM (SELECT e.at, e.gift_id AS giftId, e.gift_name AS giftName, ld_label(e.gift_id, e.gift_name) AS giftLabel, e.unit_coins AS unitCoins, e.count, i.url AS icon,
+        e.user_id AS userId, e.nickname, l.handle
+        FROM events e JOIN sessions s ON s.id=e.session LEFT JOIN gift_icons i ON i.gift_id=e.gift_id LEFT JOIN listeners l ON l.account=s.account AND l.user_id=e.user_id
         WHERE e.session=? AND ${GIFT} AND ${COUNTED} AND e.at>=? ORDER BY e.at DESC, e.id DESC LIMIT ?) ORDER BY at`).all(sessionId, since, limit);
   }
   latestSession(account, mode = 'live') {
@@ -372,6 +423,7 @@ export class Store {
     this.db.exec('BEGIN');
     try {
       this.db.prepare('DELETE FROM events WHERE session=?').run(id);
+      this.db.prepare('DELETE FROM emote_log WHERE session=?').run(id);
       this.db.prepare('DELETE FROM sessions WHERE id=?').run(id);
       this.db.exec('COMMIT');
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
@@ -388,6 +440,8 @@ export class Store {
       this.db.prepare(`DELETE FROM events WHERE user_id=? AND session IN (SELECT id FROM sessions WHERE account=?)`).run(userId, account);
       this.db.prepare('DELETE FROM listeners WHERE account=? AND user_id=?').run(account, userId);
       this.db.prepare('DELETE FROM level_log WHERE account=? AND user_id=?').run(account, userId);
+      this.db.prepare('DELETE FROM profile_changes WHERE account=? AND user_id=?').run(account, userId);
+      this.db.prepare('DELETE FROM emote_log WHERE account=? AND user_id=?').run(account, userId);
       this.db.exec('COMMIT');
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }

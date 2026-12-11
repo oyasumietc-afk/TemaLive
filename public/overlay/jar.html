@@ -14,13 +14,14 @@
 // 投げられたギフトの画像が容器の中に落ちて積み重なる演出。
 // ?shape=pot（壺）| bowl（金魚鉢）| jar（瓶）| tank（水槽）| none（容器なし・画面の下に積もる）
 // &overflow=0（あふれさせない。既定はいっぱいになると外へこぼれる）
-// &max=250（表示する最大個数。超えたら、こぼれたもの→古いものの順に消える）&size=1（大きさの倍率）
+// &max=500（表示する最大個数。指定しなければ画面いっぱいになるまで積もる。超えたら、こぼれたもの→古くて安いものの順に消える）&size=1（大きさの倍率）
 // &only=Rose,5655（このギフトだけ入れる）&label=count|coins|none（合計の表示）&test=0（配信中のテスト送信を入れない）
 const q = new URLSearchParams(location.search);
 const SHAPES = ['pot', 'bowl', 'jar', 'tank', 'none'];
 const SHAPE = SHAPES.includes(q.get('shape')) ? q.get('shape') : 'pot';
 const OVERFLOW = q.get('overflow') !== '0';
-const MAX = Math.min(600, Math.max(10, Number(q.get('max')) || 250));
+const MAX_SET = Number(q.get('max')) > 0 ? Math.min(2000, Math.max(10, Number(q.get('max')))) : 0;
+let MAX = 250;   // 画面の大きさから決める（layout）
 const SIZE = Math.min(4, Math.max(0.3, Number(q.get('size')) || 1));
 const ONLY = (q.get('only') ?? '').split(/[,、]/).map(s => s.trim().toLowerCase()).filter(Boolean);
 const LABEL = ['count', 'coins'].includes(q.get('label')) ? q.get('label') : 'none';
@@ -71,6 +72,8 @@ function layout() {
   W = window.innerWidth; H = window.innerHeight;
   cv.width = W * DPR; cv.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   V = profile();
+  // 指定が無ければ、画面いっぱいに詰まるくらいの数まで（重くなりすぎないよう1500個まで）
+  MAX = MAX_SET || Math.max(50, Math.min(1500, Math.floor(W * H / (Math.PI * baseR() ** 2))));
   V.outline = []; V.segs = [];
   if (SHAPE === 'none') return;
   // 左のふち → 底 → 右のふち の折れ線を壁にする
@@ -120,11 +123,15 @@ function imageFor(url) {
 const PALETTE = ['#ff6b9a', '#ffb347', '#7bdff2', '#b8f2a1', '#c3a6ff', '#ffd166', '#f78fb3'];
 const colorFor = name => PALETTE[[...String(name)].reduce((h, c) => (h * 31 + c.codePointAt(0)) >>> 0, 7) % PALETTE.length];
 const nameOf = item => item.giftLabel || item.giftName || '?';
+// 消すときに残す値打ち：高いギフトほど長く残り、古くなるほど下がる。いちばん低いものから消す
+// （同じ値段なら古い順。99コインなら1コインより最大個数の約1.4倍ぶん、1000コインなら約2.3倍ぶん長く残る）
+const keepScore = (coins, n, now, span) => Math.log2(1 + Math.max(0, coins || 0)) - 4 * (now - n) / Math.max(1, span);
+let made = 0;   // 入れた順の番号
 
 function makeBody(item, x, y) {
   const r = radiusFor(item.unitCoins);
   return { x, y, px: x + (Math.random() - 0.5) * 3, py: y, r, a: Math.random() * Math.PI * 2, img: imageFor(item.icon), name: nameOf(item), color: colorFor(item.giftName || item.giftId),
-    coins: item.unitCoins || 0, born: performance.now(), dying: 0, out: false };
+    coins: item.unitCoins || 0, n: made++, born: performance.now(), dying: 0, out: false };
 }
 const spawnX = r => V.cx + (Math.random() * 2 - 1) * Math.max(0, V.mouth - T - r) * 0.8;
 
@@ -159,6 +166,8 @@ function walls(b) {
     if (list) for (const i of list) hitSeg(b, V.segs[i]);
   }
   if (b.y + b.r > H) { b.y = H - b.r; bounce(b, 0, -1); b.px = b.x - (b.x - b.px) * 0.9; } // 画面の下が床（すべって画面の外へ行きすぎないよう摩擦をつける）
+  if (b.x - b.r < 0) { b.x = b.r; bounce(b, 1, 0); }          // 画面の左右も壁。こぼれたものは画面の外へ行かずに積もっていく
+  else if (b.x + b.r > W) { b.x = W - b.r; bounce(b, -1, 0); }
 }
 function step() {
   for (const b of bodies) {
@@ -221,41 +230,56 @@ function enqueue(item, n) {
   for (let i = 0; i < Math.min(n, MAX); i++) queue.push(item);
   if (queue.length > MAX) queue.splice(0, queue.length - MAX);
 }
-// 多すぎたら、こぼれたもの → 古いもの の順に消す
-function trim() {
+// 多すぎたら、こぼれたもの → 中のもの の順に、残す値打ちの低いものから消す
+function trim(extra = 0) {
   const alive = bodies.filter(b => !b.dying);
-  let excess = alive.length - MAX;
+  let excess = Math.max(alive.length - MAX, extra);
   if (excess <= 0) return;
-  const order = [...alive.filter(b => b.out), ...alive.filter(b => !b.out)];
+  const low = (a, b) => keepScore(a.coins, a.n, made, MAX) - keepScore(b.coins, b.n, made, MAX);
+  const order = [...alive.filter(b => b.out).sort(low), ...alive.filter(b => !b.out).sort(low)];
   for (let i = 0; i < excess; i++) order[i].dying = performance.now();
+}
+// 記録の並びから、同じ決まりで消していったときに残るものを選ぶ（並び順はそのまま）
+function survivors(items) {
+  const kept = [];
+  items.forEach((it, n) => {
+    kept.push({ it, n });
+    if (kept.length > MAX) { let lo = 0; for (let i = 1; i < kept.length; i++) if (keepScore(kept[i].it.unitCoins, kept[i].n, n + 1, MAX) < keepScore(kept[lo].it.unitCoins, kept[lo].n, n + 1, MAX)) lo = i; kept.splice(lo, 1); }
+  });
+  return kept.map(k => k.it);
 }
 
 // 記録から作り直す：下から詰めて並べ、見えないところで落ち着かせてから表示する
 async function reload() {
   let data;
   try { data = await fetch('/api/jar', { cache: 'no-store' }).then(r => r.json()); } catch { return; }
-  bodies.length = 0; queue.length = 0; total = { count: 0, coins: 0 };
+  bodies.length = 0; queue.length = 0; total = { count: 0, coins: 0 }; made = 0;
   const items = [];
   for (const it of data.items ?? []) {
     if (!accepts(it)) continue;
     total.count += it.count; total.coins += it.unitCoins * it.count;
     for (let i = 0; i < Math.min(it.count, MAX); i++) items.push(it);
   }
-  const keep = items.slice(-MAX);
+  const keep = survivors(items.slice(-MAX * 4));
   const floorY = SHAPE === 'none' ? H : V.bot - T;
   let y = floorY, rowH = 0, x = null, above = Math.min(V.top, H);
-  // 入りきらない分は、こぼれたものとして容器の左右の床に置く（置き場所も無ければ表示しない）
-  let base = 0; // 容器の下半分でいちばん張り出しているところより外側に置く
-  if (SHAPE !== 'none') for (let yy = Math.max(V.top, H * 0.6); yy <= V.bot; yy += 4) base = Math.max(base, V.w(yy) + T * 2 + 2);
-  const spill = { L: { x: V.cx - base, y: H, row: 0, dir: -1 }, R: { x: V.cx + base, y: H, row: 0, dir: 1 } };
-  let side = 'L';
+  // 入りきらない分は、こぼれたものとして画面の下から上へ、容器を避けて並べる（画面の上まで来たら、それ以上は置かない）
+  const sp = { y: H, x: 0, rowH: 0 };
+  const blocked = (x, y, r) => SHAPE !== 'none' && y + r > V.top - T && y - r < V.bot + T && Math.abs(x - V.cx) < V.w(Math.min(V.bot, Math.max(V.top, y))) + T * 2 + r
+    || (SHAPE !== 'none' && y + r > V.top - (V.bot - V.top) * 0.2 - r * 2 && Math.abs(x - V.cx) < V.mouth + T * 2 + r);   // 口の上に盛った分も避ける
+  // 並べる場所が無くなった分は、画面の上に横いっぱいに並べておき、落として隙間に入れる
+  const sky = { y: 0, x: 0, rowH: 0 };
+  const placeSky = b => {
+    if (sky.x + b.r * 2 > W) { sky.y -= sky.rowH; sky.x = 0; sky.rowH = 0; }
+    b.x = b.px = sky.x + b.r; b.y = b.py = sky.y - b.r; sky.x += b.r * 2.05; sky.rowH = Math.max(sky.rowH, b.r * 2); b.out = true; return true;
+  };
   const placeSpilled = b => {
-    for (let tries = 0; tries < 2; tries++, side = side === 'L' ? 'R' : 'L') {
-      const s = spill[side];
-      if (s.dir < 0 ? s.x - b.r * 2 < 0 : s.x + b.r * 2 > W) { s.y -= s.row || b.r * 2; s.row = 0; s.x = V.cx + s.dir * base; }
-      if (s.y - b.r * 2 < H * 0.7 || (s.dir < 0 ? s.x - b.r * 2 < 0 : s.x + b.r * 2 > W)) continue;
-      b.x = b.px = s.x + s.dir * b.r; b.y = b.py = s.y - b.r; s.x += s.dir * b.r * 2.05; s.row = Math.max(s.row, b.r * 2);
-      side = side === 'L' ? 'R' : 'L'; b.out = true; return true;
+    for (let guard = 0; guard < 20000; guard++) {
+      if (sp.y - b.r * 2 < 0) return placeSky(b);
+      if (sp.x + b.r * 2 > W) { sp.y -= sp.rowH || b.r * 2; sp.x = 0; sp.rowH = 0; continue; }
+      const x = sp.x + b.r, y = sp.y - b.r;
+      if (blocked(x, y, b.r)) { sp.x += b.r * 0.5; continue; }
+      b.x = b.px = x; b.y = b.py = y; sp.x += b.r * 2.05; sp.rowH = Math.max(sp.rowH, b.r * 2); b.out = true; return true;
     }
     return false;
   };
@@ -280,7 +304,7 @@ async function reload() {
     }
     if (placed) bodies.push(b);
   }
-  for (let i = 0; i < 480; i++) step();
+  for (let i = 0; i < (sky.y < 0 || sky.x > 0 ? 900 : 480); i++) step();
   for (let i = bodies.length - 1; i >= 0; i--) if (bodies[i].x < -bodies[i].r * 2 || bodies[i].x > W + bodies[i].r * 2) bodies.splice(i, 1);
   for (const b of bodies) b.out = isOut(b);
 }
@@ -360,14 +384,21 @@ function drawLabel() {
   ctx.fillStyle = '#fff'; ctx.fillText(text, W / 2, y);
 }
 
-let lost = 0, lastSpawn = 0, acc = 0, lastT = performance.now(), lastOutCheck = 0;
+// 積もっているところのうち、低い列のどれかの上（いちばん低い3列から選ぶ）
+function lowSpot(r) {
+  if (!tops.length) return r + Math.random() * (W - 2 * r);
+  const cw = W / tops.length, order = tops.map((t, c) => [t, c]).sort((a, b) => b[0] - a[0]).slice(0, 3);
+  const c = order[Math.floor(Math.random() * order.length)][1];
+  return Math.min(W - r, Math.max(r, (c + 0.5) * cw + (Math.random() - 0.5) * cw * 0.6));
+}
+let lost = 0, lastSpawn = 0, acc = 0, lastT = performance.now(), lastOutCheck = 0, full = false, tops = [], trimWait = 0;
 function frame(now) {
   // 落とす：たまっているほど速く
   const gap = queue.length > 40 ? 15 : queue.length > 10 ? 40 : 80;
   for (let n = 0; n < 8 && queue.length && now - lastSpawn > gap; n++) {
     const it = queue.shift();
     const r = radiusFor(it.unitCoins);
-    const b = makeBody(it, SHAPE === 'none' ? r + Math.random() * (W - 2 * r) : spawnX(r), -r);
+    const b = makeBody(it, full ? lowSpot(r) : SHAPE === 'none' ? r + Math.random() * (W - 2 * r) : spawnX(r), -r);
     // 落とす場所に先に落ちたものがいたら、その上から落とす（重なって壁の外へはじかれないように）
     for (const o of bodies) if (Math.abs(o.x - b.x) < o.r + r && o.y - o.r - r - 2 < b.y) b.y = o.y - o.r - r - 2;
     b.py = b.y - 2; bodies.push(b); lastSpawn = Math.max(lastSpawn + gap, now - 300); trim();
@@ -382,7 +413,21 @@ function frame(now) {
     const b = bodies[i];
     if ((b.dying && now - b.dying > 400) || b.x < -b.r * 2 || b.x > W + b.r * 2) { if (!b.dying) lost++; bodies.splice(i, 1); } // 画面の外へ転がっていったものも消す
   }
-  if (now - lastOutCheck > 500) { lastOutCheck = now; for (const b of bodies) b.out = isOut(b); trim(); }
+  if (now - lastOutCheck > 500) {
+    lastOutCheck = now;
+    for (const b of bodies) b.out = isOut(b);
+    // 画面を縦の列に分けて、列ごとに積もった（落ち着いた）もののいちばん上の高さを見る
+    const settled = b => !b.dying && now - b.born > 1500 && Math.abs(b.y - b.py) < 0.6;
+    const cw = baseR() * 2, nc = Math.max(1, Math.floor(W / cw));
+    tops = new Array(nc).fill(H);
+    for (const b of bodies) if (settled(b)) { const c = Math.min(nc - 1, Math.max(0, Math.floor(b.x / cw))); tops[c] = Math.min(tops[c], b.y - b.r); }
+    // どの列も画面の上まで積もったら、画面いっぱい。画面の上に隠れてしまった数だけ（少なくとも1つ）、
+    // 残す値打ちの低いものから消す（すき間ができて全体が沈み、隠れていたものが降りてくる）
+    // 消したあとは、上のものが降りてきて落ち着くまで待つ（続けて消しすぎないように）
+    if (now > trimWait && Math.max(...tops) < baseR() * 2.5) { trim(Math.max(1, bodies.filter(b => settled(b) && b.y + b.r < 0).length)); trimWait = now + 2500; }
+    // 容器の口まで埋まったら、そこからは画面のいちばん低いところへ降らせる（外にも積もって、画面全体が埋まっていく）
+    full = (SHAPE === 'none' || OVERFLOW) && (SHAPE === 'none' || bodies.some(b => settled(b) && !b.out && b.y - b.r < V.top + 2));
+  }
 
   ctx.clearRect(0, 0, W, H);
   drawContainerBack(); drawBubbles();

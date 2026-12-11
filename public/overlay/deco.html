@@ -17,7 +17,9 @@
 //         | sakura（桜の木）| halloween（ハロウィンのかぼちゃ）| tanabata（七夕の笹）
 // &color=green|dark|snow（ツリーの色）&spin=0|1|2（回転：止める・ゆっくり・ふつう。ツリーとケーキ）
 // &goal=100（ケーキ：このギフト数でロウソク9本すべてに火がつき、お祝いの花火が上がる）
-// &max=60（飾る最大の個数。超えたら古い飾りから入れ替わる）&size=1（飾りの大きさの倍率）
+// &max=60（飾る最大の個数。超えたら「古くて安い」飾りから入れ替わる）&size=1（飾りの大きさの倍率）
+// &pile=0（入れ替わった飾りを下に積もらせず、その場で消す。既定は画面いっぱいまで積もる）
+// &rank=1（飾りランキングを最初から出しておく。ふだんはアプリのスイッチで出し入れする）&rankn=5（ランキングに出す人数）
 // &pixel=0（ギフト画像をドット風にしない）&fx=0（雪・花びらなどを舞わせない）&top=0（いちばん高いギフトをてっぺんに飾らない）
 // &only=Rose,5655（このギフトだけ飾る）&label=count|coins|none（合計の表示）&test=0（配信中のテスト送信を飾らない）
 const q = new URLSearchParams(location.search);
@@ -34,6 +36,9 @@ const TOP = q.get('top') !== '0';
 const ONLY = (q.get('only') ?? '').split(/[,、]/).map(s => s.trim().toLowerCase()).filter(Boolean);
 const LABEL = ['count', 'coins'].includes(q.get('label')) ? q.get('label') : 'none';
 const SHOW_TEST = q.get('test') !== '0';
+const PILE = q.get('pile') !== '0';
+const RANK_N = Math.min(10, Math.max(3, Number(q.get('rankn')) || 5));
+let showRank = q.get('rank') === '1';
 
 const cv = document.getElementById('c'), ctx = cv.getContext('2d');
 // 低い解像度（ドット1つ＝P×Pピクセル）の下書き。オブジェ本体はここに1ドットずつ描いてから拡大する
@@ -43,6 +48,9 @@ const G = {};                // オブジェの形（ドット単位）
 let slots = [], placed = []; // 飾る場所と、そこにある飾り
 const leaving = [], queue = [];
 let total = { count: 0, coins: 0 }, seq = 0, best = null, bestChanged = 0, celebrated = 0;
+// 入れ替えるときに残す値打ち：高いギフトほど長く残り、古くなるほど下がる。いちばん低いものから外す
+// （同じ値段なら古い順。99コインなら1コインより飾りの数の約1.4周ぶん、1000コインなら約2.3周ぶん長く残る）
+const keepScore = (coins, n, now, span) => Math.log2(1 + Math.max(0, coins || 0)) - 4 * (now - n) / Math.max(1, span);
 const baseDots = () => 9 * SIZE;
 const bestDots = () => Math.round(13 * Math.min(1.6, SIZE));
 const dotsFor = coins => Math.round(baseDots() * Math.min(2.2, 1 + 0.32 * Math.log10(Math.max(1, coins))));
@@ -144,6 +152,7 @@ const DESIGNS = {};
     },
     pos(s, rot) { const ph = s.a + rot, r = width(s.t) * 0.86; return { x: G.cx + r * Math.sin(ph), y: G.top + s.t * G.h, depth: Math.cos(ph) }; },
     best() { return { x: G.cx, y: G.top - 1 - (STAR.length - 2) * G.k - bestDots() / 2 - 1 }; },
+    floor() { const rw = G.R * 1.15; return { y: G.trunk + Math.max(2, G.R * 0.09) * 0.4, x0: G.cx - rw, x1: G.cx + rw }; },
     draw(now, rot) {
       const { cx, top, base, h } = G;
       // 地面の雪
@@ -223,6 +232,7 @@ const DESIGNS = {};
     },
     pos(s, rot) { const T = G.tiers[s.tier], ph = s.a + rot; return { x: G.cx + T.r * 0.97 * Math.sin(ph), y: T.yTop + s.f * T.h + T.ry * Math.cos(ph), depth: Math.cos(ph) }; },
     best() { const T = G.tiers[2]; return { x: G.cx, y: T.yTop - bestDots() / 2 + 1 }; },
+    floor() { const B = G.tiers[0], prx = G.rb * 1.2; return { y: G.base + B.ry * 1.6, x0: G.cx - prx, x1: G.cx + prx }; },
     draw(now, rot) {
       const B = G.tiers[0], prx = G.rb * 1.2, pry = B.ry * 1.5, py = G.base + B.ry;
       region(G.cx - prx, py - pry, G.cx + prx, py + pry, (x, y) => { const X = (x - G.cx) / prx, Y = (y - py) / pry, d = X * X + Y * Y; return d > 1 ? 0 : d > 0.8 ? PLATE[Y > 0 ? 0 : 2] : PLATE[1]; });
@@ -263,6 +273,7 @@ const DESIGNS = {};
     },
     pos(s) { return { x: s.x, y: s.y, depth: 1 }; },
     best() { return { x: G.hx, y: G.hy - G.R * 0.1 }; },
+    floor() { return { y: GH - 1, x0: G.hx - G.R, x1: G.hx + G.R }; },
     draw() {
       const { hx, hy, R } = G, deg = 180 / Math.PI;
       // 柄（竹）
@@ -301,6 +312,7 @@ const DESIGNS = {};
     slots(n) { const S = G.S; return scatter(n, (x, y) => heart(x, y, 0.76), [G.cx - S * 1.2, G.cy - S * 1.3, G.cx + S * 1.2, G.cy + S], baseDots() * 1.12, 7); },
     pos(s) { return { x: s.x, y: s.y, depth: 1 }; },
     best() { return { x: G.cx, y: G.cy - G.S * 1.02 }; },
+    floor() { return { y: GH - 1, x0: G.cx - G.S * 1.15, x1: G.cx + G.S * 1.15 }; },
     draw() {
       const { cx, cy, S } = G;
       region(cx - S * 1.2, cy - S * 1.3, cx + S * 1.2, cy + S * 1.05, (x, y) => {
@@ -327,6 +339,7 @@ const DESIGNS = {};
     slots(n) { const R = G.R; return scatter(n, (x, y) => inCanopy(x, y, baseDots() * 0.3), [G.cx - R, G.cy - R * 0.7, G.cx + R, G.cy + R * 0.5], baseDots() * 1.05, 11); },
     pos(s) { return { x: s.x, y: s.y, depth: 1 }; },
     best() { return { x: G.cx, y: G.cy - 0.68 * G.R - bestDots() / 2 + 3 }; },
+    floor() { const rw = G.R * 1.1; return { y: G.ground + 1, x0: G.cx - rw, x1: G.cx + rw }; },
     draw() {
       const { cx, cy, R } = G;
       // 地面の花びらのじゅうたん
@@ -378,6 +391,7 @@ const DESIGNS = {};
     },
     pos(s) { return { x: s.x, y: s.y, depth: 1 }; },
     best() { return { x: G.cx, y: G.apex - bestDots() / 2 - 1 }; },
+    floor() { return { y: GH - 1, x0: G.cx - G.rx * 1.45, x1: G.cx + G.rx * 1.45 }; },
     draw(now) {
       const { cx, cy, rx, ry, openY, openRx, apex } = G;
       // 持ち手
@@ -421,6 +435,7 @@ const DESIGNS = {};
     },
     pos(s, rot, now) { return { x: s.ax + Math.sin(now / 1100 + s.ph) * 0.8, y: s.ay, depth: 1 }; },
     best() { return { x: G.sx(1), y: G.topY - 2 * 9 / 2 - bestDots() / 2 - 2 }; },
+    floor() { return { y: GH - 1, x0: GW * 0.12, x1: GW * 0.88 }; },
     draw(now) {
       // 笹の幹（節つき）
       for (let i = 0, n = Math.ceil((G.base - G.topY) * 1.5); i <= n; i++) {
@@ -460,6 +475,7 @@ function layout() {
   D.layout();
   slots = D.slots(MAX);
   placed = new Array(slots.length).fill(null); leaving.length = 0;
+  pileLayout();
   pixCache.clear();
 }
 let resizeTimer = 0;
@@ -519,20 +535,107 @@ function enqueue(item, n) {
   total.count += n; total.coins += (item.unitCoins || 0) * n;
   considerBest(item);
   for (let i = 0; i < Math.min(n, MAX); i++) queue.push(item);
-  if (queue.length > MAX) queue.splice(0, queue.length - MAX);
+  // 待ちが多すぎるときは、古い分を飛ばさずにすぐ飾る（外れた飾りも積もるので、読み直したときと同じになる）
+  const limit = Math.max(MAX, slots.length + (PILE ? pile.cap : 0));
+  while (queue.length > limit) hang(queue.shift(), performance.now(), false);
 }
 function hang(item, now, animate) {
   if (!slots.length) return;
-  const slot = seq % slots.length; seq++;
-  const old = placed[slot];
-  if (old && animate) { old.dying = now; leaving.push(old); }
-  placed[slot] = { item, slot, dots: dotsFor(item.unitCoins), color: colorFor(item.giftName || item.giftId), born: animate ? now : -1e9, from: Math.random() < 0.5 ? -1 : 1 };
+  // 空いている場所から順に使う。空きが無ければ、残す値打ちがいちばん低い飾りの場所を使う
+  let slot = placed.indexOf(null);
+  if (slot < 0) {
+    slot = 0;
+    for (let i = 1; i < placed.length; i++) if (keepScore(placed[i].item.unitCoins, placed[i].n, seq, placed.length) < keepScore(placed[slot].item.unitCoins, placed[slot].n, seq, placed.length)) slot = i;
+    unhang(placed[slot], now, animate);
+  }
+  placed[slot] = { item, slot, n: seq++, dots: dotsFor(item.unitCoins), color: colorFor(item.giftName || item.giftId), born: animate ? now : -1e9, from: Math.random() < 0.5 ? -1 : 1 };
+}
+// 外した飾り：下に積もらせる（pile=0 のときは、その場で消す）
+function unhang(o, now, animate) {
+  if (PILE) {
+    const s = slots[o.slot], pos = D.pos(s, rot, now), hangLen = D.hook === 'string' ? s.len : 0;
+    pileAdd(o, pos.x, pos.y + (hangLen ? hangLen + o.dots / 2 : 0), now, animate);
+  } else if (animate) { o.dying = now; leaving.push(o); }
+}
+
+// ---------- 地面に積もる飾り ----------
+// 画面の横幅いっぱいをマスに分け、落ちてきた場所のマスに積む。となりのほうが低ければ転がって、山の形になる。
+// オブジェの地面（雪・お皿など）の上はそこに、それ以外は画面の下に積もる。消さずに、画面の上まで積もっていく。
+// 画面が本当にいっぱいになったときだけ、積もったものの中で残す値打ちがいちばん低いものを消し、その上にあったものが下がる。
+const pile = { cols: [], base: [], cell: 4, step: 4, x0: 0, cap: 1 }, pileLeaving = [];
+const pileDots = () => Math.max(4, Math.round(baseDots() * 0.8));
+function pileLayout() {
+  const f = D.floor?.() ?? { y: GH - 1, x0: 0, x1: GW };
+  const cell = pileDots(), n = Math.max(1, Math.floor(GW / cell)), x0 = (GW - n * cell) / 2, step = cell * 0.92;
+  const base = Array.from({ length: n }, (_, c) => { const x = x0 + (c + 0.5) * cell; return x >= f.x0 && x <= f.x1 ? f.y : GH - 0.5; });
+  Object.assign(pile, { cell, step, x0, base, cols: Array.from({ length: n }, () => []) });
+  pile.cap = base.reduce((a, b) => a + Math.max(0, Math.floor(b / step)), 0);
+  pileLeaving.length = 0;
+}
+const colTop = c => pile.base[c] - pile.cols[c].length * pile.step;
+const colFull = c => colTop(c) - pile.step < 0;
+function pileTarget(e, c, r) {
+  e.col = c; e.row = r;
+  e.tx = pile.x0 + (c + 0.5) * pile.cell + (hash(e.n, 7) - 0.5) * pile.cell * 0.35;
+  e.ty = pile.base[c] - (r + 0.5) * pile.step;
+}
+function pileAdd(o, x, y, now, animate) {
+  const cols = pile.cols, n = cols.length;
+  if (!n) return;
+  const e = { item: o.item, n: o.n, color: o.color, x, y, vy: 0, landed: !animate, dots: pileDots() };
+  for (;;) {
+    let c = Math.max(0, Math.min(n - 1, Math.floor((x - pile.x0) / pile.cell)));
+    // となりのほうが（半分以上）低ければ転がる。左右とも低ければ低いほう、同じなら決まった向き
+    for (let k = 0; k < n; k++) {
+      const h = colTop(c) + pile.step / 2, l = c > 0 && !colFull(c - 1) ? colTop(c - 1) : -Infinity, r = c < n - 1 && !colFull(c + 1) ? colTop(c + 1) : -Infinity;
+      if (Math.max(l, r) <= h) break;
+      c = l > r || (l === r && hash(e.n, k) < 0.5) ? c - 1 : c + 1;
+    }
+    // その列が画面の上まで届いていたら、いちばん近い空いている列
+    if (colFull(c)) {
+      let best = -1;
+      for (let d = 1; d < n && best < 0; d++) for (const cc of [c - d, c + d]) if (best < 0 && cc >= 0 && cc < n && !colFull(cc)) best = cc;
+      if (best < 0) { pileRemoveLowest(now, animate); continue; }
+      c = best;
+    }
+    pileTarget(e, c, cols[c].length); cols[c].push(e);
+    if (!animate) { e.x = e.tx; e.y = e.ty; }
+    return;
+  }
+}
+function pileRemoveLowest(now, animate) {
+  let lo = null;
+  for (const col of pile.cols) for (const e of col) if (!lo || keepScore(e.item.unitCoins, e.n, seq, pile.cap) < keepScore(lo.item.unitCoins, lo.n, seq, pile.cap)) lo = e;
+  if (!lo) return;
+  const col = pile.cols[lo.col]; col.splice(lo.row, 1);
+  for (let r = lo.row; r < col.length; r++) { pileTarget(col[r], lo.col, r); col[r].landed = !animate; if (!animate) col[r].y = col[r].ty; }
+  if (animate) { lo.dying = now; pileLeaving.push(lo); }
+}
+function drawPileItem(e, dt, now) {
+  let alpha = 1;
+  if (e.dying) { const d = (now - e.dying) / 500; if (d >= 1) return false; alpha = 1 - d; }
+  else if (!e.landed) {   // 重さで落ちて、着いたら少しはねる
+    e.vy += 160 * dt; e.y += e.vy * dt; e.x += (e.tx - e.x) * Math.min(1, dt * 5);
+    if (e.y >= e.ty) { e.y = e.ty; if (e.vy > 30) e.vy = -e.vy * 0.25; else { e.vy = 0; e.x = e.tx; e.landed = true; } }
+  }
+  const dots = e.dots, size = dots * P, px = Math.round(e.x - dots / 2) * P, py = Math.round(e.y - dots / 2) * P;
+  ctx.globalAlpha = alpha;
+  const spr = sprite(e.item.icon, dots);
+  if (spr) ctx.drawImage(spr, px, py, size, size);
+  else { ctx.fillStyle = e.color; ctx.beginPath(); ctx.arc(px + size / 2, py + size / 2, size / 2, 0, Math.PI * 2); ctx.fill(); }
+  ctx.globalAlpha = 1;
+  return true;
+}
+function drawPile(dt, now) {
+  for (const col of pile.cols) for (const e of col) drawPileItem(e, dt, now);
+  for (let i = pileLeaving.length - 1; i >= 0; i--) if (!drawPileItem(pileLeaving[i], dt, now)) pileLeaving.splice(i, 1);
 }
 
 async function reload() {
   let data;
   try { data = await fetch('/api/jar', { cache: 'no-store' }).then(r => r.json()); } catch { return; }
   placed.fill(null); leaving.length = 0; queue.length = 0; total = { count: 0, coins: 0 }; seq = 0; best = null;
+  pileLayout();
   const items = [];
   for (const it of data.items ?? []) {
     if (!accepts(it)) continue;
@@ -540,9 +643,8 @@ async function reload() {
     considerBest(it);
     for (let i = 0; i < Math.min(it.count, MAX); i++) items.push(it);
   }
-  const keep = items.slice(-slots.length);
-  seq = Math.max(0, items.length - keep.length);
-  for (const it of keep) hang(it, 0, false);
+  // 入れ替えの決まりは前の飾りしだいなので、頭から順に飾り直す（多すぎるときは、残りうる分だけ）
+  for (const it of items.slice(-(slots.length + (PILE ? pile.cap : 0)) * 4)) hang(it, performance.now(), false);
   celebrated = total.count >= GOAL ? -1 : 0;   // 読み直したときは、お祝いをやり直さない
 }
 
@@ -653,6 +755,65 @@ function drawFireworks(dt, now) {
   }
   ctx.globalAlpha = 1;
 }
+// ---------- 飾りランキング：いま画面にある飾り（吊るしたもの＋積もったもの）を、送った人ごとに数える ----------
+// Pt は飾りの値打ち。1コイン＝1Pt（バラ1個＝1Pt、3000コインのギフト1個＝3000Pt）
+let rankRows = [], rankPeople = 0, rankAt = 0, rankAlpha = 0;
+function computeRank() {
+  const m = new Map();
+  const add = it => {
+    const k = it.userId || it.nickname || '?';
+    let r = m.get(k);
+    if (!r) m.set(k, r = { name: it.nickname || (it.handle ? '@' + it.handle : 'ゲスト'), count: 0, pt: 0 });
+    r.count++; r.pt += Math.max(0, it.unitCoins || 0);
+  };
+  for (const o of placed) if (o) add(o.item);
+  for (const col of pile.cols) for (const e of col) add(e.item);
+  rankPeople = m.size;
+  rankRows = [...m.values()].sort((a, b) => b.pt - a.pt || b.count - a.count).slice(0, RANK_N);
+}
+function fitText(text, max) {
+  if (ctx.measureText(text).width <= max) return text;
+  let t = [...text];
+  while (t.length > 1 && ctx.measureText(t.join('') + '…').width > max) t.pop();
+  return t.join('') + '…';
+}
+function drawRank(now, dt) {
+  rankAlpha = Math.max(0, Math.min(1, rankAlpha + (showRank ? dt : -dt) * 4));
+  if (rankAlpha <= 0) return;
+  if (now - rankAt > 500) { rankAt = now; computeRank(); }
+  const fs = Math.max(14, Math.round(Math.min(W, H * 0.75) * 0.034)), pad = Math.round(fs * 0.7), lh = Math.round(fs * 1.5);
+  const w = Math.min(W - pad * 2, Math.max(fs * 15, W * 0.46)), rows = Math.max(1, rankRows.length);
+  const h = pad * 2 + lh * 1.6 + rows * lh;
+  const x = pad, y = pad;
+  ctx.save(); ctx.globalAlpha = rankAlpha;
+  ctx.fillStyle = 'rgba(20,14,34,0.82)'; ctx.strokeStyle = 'rgba(255,255,255,0.25)'; ctx.lineWidth = Math.max(1, fs / 10);
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, fs * 0.6); ctx.fill(); ctx.stroke();
+  ctx.textBaseline = 'middle';
+  ctx.font = `bold ${fs}px "Segoe UI", "Yu Gothic UI", sans-serif`; ctx.fillStyle = '#ffd34d'; ctx.textAlign = 'left';
+  ctx.fillText('🏆 飾りランキング', x + pad, y + pad + lh * 0.5);
+  ctx.font = `${Math.round(fs * 0.62)}px "Segoe UI", "Yu Gothic UI", sans-serif`; ctx.fillStyle = 'rgba(255,255,255,0.7)'; ctx.textAlign = 'right';
+  ctx.fillText(`いま飾られている分・1コイン＝1Pt${rankPeople > rankRows.length ? `（${rankPeople}人中）` : ''}`, x + w - pad, y + pad + lh * 0.5);
+  const top = y + pad + lh * 1.6, MEDAL = ['#ffd34d', '#d6dde8', '#e3a167'];
+  if (!rankRows.length) {
+    ctx.font = `${fs}px "Segoe UI", "Yu Gothic UI", sans-serif`; ctx.fillStyle = 'rgba(255,255,255,0.75)'; ctx.textAlign = 'left';
+    ctx.fillText('まだありません', x + pad, top + lh * 0.5);
+  }
+  rankRows.forEach((r, i) => {
+    const cy = top + lh * (i + 0.5);
+    ctx.font = `bold ${fs}px "Segoe UI", "Yu Gothic UI", sans-serif`; ctx.textAlign = 'center'; ctx.fillStyle = MEDAL[i] ?? '#ffffff';
+    ctx.fillText(String(i + 1), x + pad + fs * 0.5, cy);
+    const ptText = `${r.pt.toLocaleString('ja-JP')} Pt`, cntText = `×${r.count.toLocaleString('ja-JP')}`;
+    ctx.textAlign = 'right'; ctx.fillStyle = '#ffffff'; ctx.fillText(ptText, x + w - pad, cy);
+    const ptW = Math.max(ctx.measureText(ptText).width, fs * 4.2);
+    ctx.font = `${Math.round(fs * 0.85)}px "Segoe UI", "Yu Gothic UI", sans-serif`; ctx.fillStyle = 'rgba(255,255,255,0.75)';
+    ctx.fillText(cntText, x + w - pad - ptW - fs * 0.6, cy);
+    const cntW = Math.max(ctx.measureText(cntText).width, fs * 2.4);
+    ctx.font = `${fs}px "Segoe UI", "Yu Gothic UI", sans-serif`; ctx.textAlign = 'left'; ctx.fillStyle = '#ffffff';
+    const nameX = x + pad + fs * 1.4;
+    ctx.fillText(fitText(r.name, x + w - pad - ptW - fs * 0.6 - cntW - fs * 0.6 - nameX), nameX, cy);
+  });
+  ctx.restore();
+}
 function drawLabel() {
   if (LABEL === 'none') return;
   const text = LABEL === 'coins' ? `${total.coins.toLocaleString('ja-JP')} コイン` : `🎁 ${total.count.toLocaleString('ja-JP')}`;
@@ -666,7 +827,7 @@ let rot = 0, lastT = performance.now(), lastHang = 0;
 function frame(now) {
   const dt = Math.min(0.1, (now - lastT) / 1000); lastT = now;
   if (D.spin) rot += SPIN * dt;
-  const gap = queue.length > 30 ? 40 : queue.length > 8 ? 90 : 160;
+  const gap = queue.length > 100 ? 15 : queue.length > 30 ? 40 : queue.length > 8 ? 90 : 160;
   if (queue.length && now - lastHang > gap) { hang(queue.shift(), now, true); lastHang = now; }
 
   buf.fill(0); D.draw(now, rot); lctx.putImageData(img, 0, 0); D.post?.(now);
@@ -680,10 +841,12 @@ function frame(now) {
   ctx.drawImage(low, 0, 0, GW * P, GH * P);
   for (const o of front) drawOrnament(o, rot, now);
   for (let i = leaving.length - 1; i >= 0; i--) if (!drawOrnament(leaving[i], rot, now)) leaving.splice(i, 1);
+  drawPile(dt, now);
   drawBest(now);
   drawParts(dt, now);
   drawFireworks(dt, now);
   drawLabel();
+  drawRank(now, dt);
   requestAnimationFrame(frame);
 }
 layout();
@@ -696,8 +859,9 @@ es.onmessage = ev => {
   else if (m.kind === 'event' && m.event?.type === 'gift') {
     const e = m.event;
     if (e.excluded || (e.test && e.sessionMode !== 'test' && !SHOW_TEST)) return;
-    enqueue({ giftId: e.giftId, giftName: e.giftName, giftLabel: e.giftLabel, unitCoins: e.unitCoins, icon: e.giftIcon }, e.count || 1);
-  }
+    enqueue({ giftId: e.giftId, giftName: e.giftName, giftLabel: e.giftLabel, unitCoins: e.unitCoins, icon: e.giftIcon, userId: e.userId, nickname: e.nickname, handle: e.handle }, e.count || 1);
+  } else if (m.kind === 'decoRank') showRank = !!m.show;
+  if (m.kind === 'hello' && typeof m.decoRank === 'boolean' && q.get('rank') !== '1') showRank = m.decoRank;
 };
 </script>
 </body>

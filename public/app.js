@@ -1,4 +1,5 @@
 // TemaLive 管理画面
+import { MANUAL } from './manual.mjs';
 const $ = s => document.querySelector(s);
 // 子要素の配列・null を扱いやすくする（null が「null」と表示されないように）
 for (const m of ['replaceChildren', 'append']) {
@@ -81,15 +82,40 @@ const S = { tab: 'live', rankBy: 'coins', ranking: { coins: [], likes: [] }, sta
 const origin = () => `http://127.0.0.1:${S.port}`;
 // ギフトの日本語の表示名（登録されていなければ届いた名前のまま）
 const gname = (id, name) => S.settings.giftNamesJa?.[String(id ?? '')] || name || '（名前なし）';
-const ICON = { gift: '🎁', like: '❤️', follow: '➕', share: '🔁', chat: '💬', member: '👋' };
+const ICON = { gift: '🎁', like: '❤️', follow: '➕', share: '🔁', chat: '💬', member: '👋', emote: '✨' };
+// スタンプ（TikTokの emoteScene から）。スーパーファン・ファンクラブ用は色の付いた印を出す
+const EMOTE_SCENE = { super: 'スーパーファン', fanclub: 'ファンクラブ', game: 'ゲーム' };
+const stampImg = (m, size = 22) => el('img', { class: 'stamp', src: m.image ?? '', width: size, height: size, loading: 'lazy', referrerpolicy: 'no-referrer', title: EMOTE_SCENE[m.scene] ? EMOTE_SCENE[m.scene] + 'のスタンプ' : 'スタンプ',
+  onerror: e => { e.target.replaceWith(el('span', { class: 'stamp none', title: e.target.title }, '✨')); } });
+const sceneTag = scene => (EMOTE_SCENE[scene] && scene !== 'game' ? el('span', { class: 'tag scene ' + scene }, EMOTE_SCENE[scene]) : null);
+// ID・名前・アイコン・プロフィールが変わったときの、さりげない印
+const CHANGE_NAME = { handle: 'ID', nickname: '名前', avatar: 'アイコン', bio: 'プロフィール' };
+function changeText(c) {
+  if (c.field === 'handle') return `@${c.old} → @${c.new}`;
+  if (c.field === 'nickname') return `${c.old} → ${c.new}`;
+  if (c.field === 'bio') return `「${c.old}」→「${c.new}」`;
+  return '';
+}
+// アイコンの前後。画像が読めなかったら（古いアイコンの場所は期限切れになることがある）絵は出さない
+function avatarChange(c) {
+  const box = el('span', { class: 'avChange' }, ' ');
+  const img = url => el('img', { class: 'avatar', src: url ?? '', referrerpolicy: 'no-referrer', onerror: () => box.remove() });
+  box.append(img(c.old), '→', img(c.new));
+  return box;
+}
+function changeTags(changes) {
+  if (!changes?.length) return null;
+  return changes.map(c => el('span', { class: 'tag changed', title: `${CHANGE_NAME[c.field]}が変わりました${changeText(c) ? '：' + changeText(c) : ''}` },
+    '✏️ ', CHANGE_NAME[c.field], c.field === 'avatar' ? avatarChange(c) : c.field === 'bio' ? '' : ['：', changeText(c)]));
+}
 const TYPE_NAME = { gift: 'ギフト', like: 'いいね', follow: 'フォロー', share: 'シェア', chat: 'コメント', member: '入室' };
 const STATE_NAME = { idle: '未接続', connecting: '接続中…', live: '配信に接続中', reconnecting: '再接続中', error: 'エラー' };
 const OBS_NAME = { disconnected: '未接続', connecting: '接続中…', connected: '接続済み', error: 'エラー' };
 
 async function load() {
   const d = await api('/api/state');
-  Object.assign(S, { status: d.status, settings: d.settings, counters: d.counters, recent: d.recent, goals: d.goals, triggers: d.triggers, obs: d.obs, logs: d.logs, meta: d.meta, port: d.port, dataDir: d.dataDir, queue: d.status.queue, ranking: d.ranking, version: d.version });
-  renderNav(); render();
+  Object.assign(S, { status: d.status, settings: d.settings, counters: d.counters, recent: d.recent, goals: d.goals, triggers: d.triggers, obs: d.obs, logs: d.logs, meta: d.meta, port: d.port, dataDir: d.dataDir, queue: d.status.queue, ranking: d.ranking, decoRank: !!d.decoRank, clips: d.clips ?? null, version: d.version });
+  renderNav(); render(); renderClipReview();
   api('/api/update').then(u => { S.update = u; renderUpdate(); }).catch(() => {});
 }
 
@@ -113,6 +139,8 @@ function connectEvents() {
       case 'queue': S.queue = m.length; if (S.tab === 'live') renderLogs(); break;
       case 'goalReached': toast(`🎉 目標「${m.title}」${fmt(m.target)} 達成！`); break;
       case 'ranking': S.ranking = m.ranking; if (S.tab === 'live') renderLiveRanking(); break;
+      case 'decoRank': S.decoRank = !!m.show; refreshDecoRankButtons(); break;
+      case 'clips': S.clips = m.clips; renderRecorder(); renderClipReview(); break;
       case 'profile':
         S.settings = m.settings; S.goals = m.goals; S.triggers = m.triggers; goalEditor = null; triggerEditor = null;
         if (['goals', 'triggers', 'live'].includes(S.tab)) render();
@@ -157,7 +185,62 @@ document.querySelectorAll('#nav button[data-tab]').forEach(b => b.addEventListen
 function render() {
   main.replaceChildren();
   main.scrollTop = 0;
-  ({ live: renderLive, goals: renderGoals, triggers: renderTriggers, effects: renderEffects, media: renderMedia, history: renderHistory, listeners: renderListeners, settings: renderSettings })[S.tab]();
+  ({ live: renderLive, goals: renderGoals, triggers: renderTriggers, effects: renderEffects, media: renderMedia, history: renderHistory, listeners: renderListeners, settings: renderSettings, manual: () => renderManual() })[S.tab]();
+}
+
+// =====================================================================
+// 説明書（中身は manual.mjs）
+// =====================================================================
+/** 画面の見出し。右に、その画面の説明へのボタンを付ける */
+const pageTitle = (title, id) => el('div', { class: 'row pageTitle' }, el('h1', { class: 'grow' }, title), manualLink(id));
+/** 画面の短い説明。最後に説明書の該当の所へのリンクを付ける */
+const hint = (text, id, ...extra) => el('div', { class: 'help' }, text, id ? [' ', el('a', { href: '#', class: 'more', onclick: e => { e.preventDefault(); openManual(id); } }, '📖 くわしく')] : null, ...extra);
+function manualLink(id) {
+  return el('button', { class: 'btn small manualLink', title: 'この画面の説明を開く', onclick: e => { e.stopPropagation(); openManual(id); } }, '📖 説明');
+}
+function openManual(id) {
+  S.tab = 'manual';
+  document.querySelectorAll('#nav button').forEach(x => x.classList.toggle('active', x.dataset.tab === 'manual'));
+  renderManual(id);
+}
+// 「**太字**」と「`値`」だけを飾る（HTMLとしては読まない）
+function inline(text) {
+  return String(text).split(/(\*\*[^*]+\*\*|`[^`]+`)/).filter(Boolean).map(p =>
+    p.startsWith('**') ? el('b', {}, p.slice(2, -2)) : p.startsWith('`') ? el('span', { class: 'code' }, p.slice(1, -1)) : p);
+}
+function manualBody(lines) {
+  const out = []; let list = null, kind = '';
+  for (const line of lines) {
+    const m = /^(- |1\. )/.exec(line);
+    if (m) {
+      const k = m[1] === '- ' ? 'ul' : 'ol';
+      if (!list || kind !== k) { list = el(k, {}); kind = k; out.push(list); }
+      list.append(el('li', {}, inline(line.slice(m[1].length))));
+      continue;
+    }
+    list = null;
+    out.push(line.startsWith('## ') ? el('h3', {}, line.slice(3)) : el('p', {}, inline(line)));
+  }
+  return out;
+}
+let manualQ = '';
+function renderManual(focus) {
+  main.replaceChildren();
+  const search = el('input', { type: 'search', placeholder: '説明書の中を探す（例：録画、初見、OBS）', value: manualQ, style: 'width:100%' });
+  const toc = el('div', { class: 'manualToc' });
+  const body = el('div', { class: 'manualBody' });
+  const draw = () => {
+    const q = manualQ.trim();
+    const list = MANUAL.filter(sec => !q || sec.title.includes(q) || sec.body.some(l => l.includes(q)));
+    toc.replaceChildren(...list.map(sec => el('a', { href: '#', onclick: e => { e.preventDefault(); $('#man-' + sec.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); } }, sec.title)));
+    body.replaceChildren(...(list.length ? list.map(sec => el('section', { class: 'card manualSec', id: 'man-' + sec.id }, el('h2', {}, sec.title), manualBody(sec.body)))
+      : [el('div', { class: 'empty' }, '見つかりませんでした')]));
+  };
+  search.oninput = () => { manualQ = search.value; draw(); };
+  draw();
+  main.append(el('h1', {}, '📖 説明書'), el('div', { class: 'manualWrap' }, el('div', { class: 'manualSide' }, search, toc), body));
+  main.scrollTop = 0;
+  if (focus) { manualQ = ''; search.value = ''; draw(); requestAnimationFrame(() => { const t = $('#man-' + focus); if (t) { t.scrollIntoView({ block: 'start' }); t.classList.add('flash'); setTimeout(() => t.classList.remove('flash'), 1600); } }); }
 }
 
 // =====================================================================
@@ -173,8 +256,8 @@ function recorderCard() {
 }
 function renderRecorder() {
   const card = $('#recorderCard'); if (!card) return;
-  const head = el('h2', {}, '🎬 ギフト演出の録画');
-  const help = el('div', { class: 'help' }, 'TikTokの録画やアーカイブにはギフトの演出が映りません。PCで見たときの視聴画面を別のウィンドウで開き、演出が映った状態で録画します。');
+  const head = el('div', { class: 'row' }, el('h2', { class: 'grow', style: 'margin:0' }, '🎬 ギフト演出の録画'), manualLink('record'));
+  const help = hint('TikTokの録画に映らないギフトの演出を、PCの視聴画面から録ります。', 'record');
   if (!window.livedeck?.recorder) { card.replaceChildren(head, help, el('div', { class: 'muted small' }, 'この機能はアプリ版（インストールしたTemaLive）でだけ使えます。')); return; }
   const r = S.recorder; if (!r) { card.replaceChildren(head, help, el('div', { class: 'muted' }, '読み込み中…')); return; }
   const rc = (cmd, arg) => guard(async () => { S.recorder = await window.livedeck.recorder(cmd, arg); renderRecorder(); });
@@ -185,7 +268,7 @@ function renderRecorder() {
     el('button', { class: 'btn' + (r.viewer ? '' : ' primary'), onclick: rc('open', acct.value) }, r.viewer ? '視聴画面を表示' : '視聴画面を開く'),
     r.viewer ? el('button', { class: 'btn', onclick: rc('close') }, '閉じる') : null));
   rows.push(el('div', { class: 'small muted', style: 'margin-bottom:8px' }, r.viewer
-    ? '視聴画面を開いています。録画中はウィンドウを閉じないでください（ほかのウィンドウの後ろに隠れていても録れます）。音はPCのスピーカーからは鳴らしません（録画には入ります）。ログインを求められたら、その画面でログインしてください。'
+    ? '視聴画面を開いています。録画中は閉じないでください（後ろに隠れていても録れます）。'
     : '配信中に開いてください。録画の前に、視聴画面にギフトの演出が出ることを確かめてください。'));
   rows.push(el('div', { class: 'row', style: 'margin-bottom:8px' },
     field('長さ', select(Object.fromEntries(r.lengths.map(s => [s, lenLabel(s)])), String(r.prefs.length), e => rc('prefs', { length: Number(e.target.value) })()))));
@@ -200,6 +283,7 @@ function renderRecorder() {
     el('label', { class: 'row grow', style: 'gap:6px' }, el('input', { type: 'checkbox', checked: r.armed, disabled: off, onchange: e => rc('arm', e.target.checked)() }),
       el('span', {}, 'さかのぼり録画の準備', el('span', { class: 'small muted' }, r.armed ? `（直近 ${mmss(r.buffered)} をためています）` : '（オンの間、直近の映像をため続けます）'))),
     el('button', { class: 'btn primary', disabled: off || !r.armed || r.saving || r.buffered < 2, onclick: rc('saveBack') }, r.saving ? '保存中…' : `⏪ ${len}前から保存`)));
+  rows.push(autoClipRow(r));
   if (r.capturing) rows.push(el('div', { class: 'small', style: 'margin-top:6px' }, r.audio === 'ok' ? '🔊 音も録れています' : r.audio === 'silent' ? '🔇 音が入っていません（配信が無音か、視聴画面の再生が止まっています）' : '🔇 音を取り込めていません（映像だけ録ります）'));
   if (r.error) rows.push(el('div', { class: 'small', style: 'color:#ff8a8a;margin-top:6px' }, r.error));
   rows.push(el('div', { class: 'row', style: 'margin-top:10px' }, el('b', { class: 'grow small' }, '保存した録画'), el('button', { class: 'btn small', onclick: rc('folder') }, 'フォルダを開く')));
@@ -209,23 +293,74 @@ function renderRecorder() {
   card.replaceChildren(...rows);
 }
 
+// 高額ギフトの自動録画（オン・オフ、いまの様子、確認待ちの本数）
+function autoClipRow(r) {
+  const c = S.clips; if (!c) return null;
+  const tiers = c.tiers.slice().reverse().map(t => `${fmt(t.coins)}コイン以上 → 前後${lenLabel(t.pre)}（${lenLabel(t.pre + t.post)}）`).join('　');
+  const status = !c.auto ? el('span', { class: 'small muted' }, 'オフ')
+    : !r.viewer ? el('span', { class: 'small', style: 'color:var(--warn)' }, '⚠ 視聴画面が開いていないので録れません。配信中は上の「視聴画面を開く」を押しておいてください')
+    : c.recording ? el('b', { class: 'small', style: 'color:#ff4f8b' }, `⏺ 自動録画中（${c.recording}本）`)
+    : c.ready ? el('span', { class: 'small', style: 'color:var(--ok)' }, '● 準備OK（高額ギフトが来たら自動で録ります）')
+    : el('span', { class: 'small muted' }, '準備しています…');
+  return el('div', { class: 'autoClip' },
+    el('label', { class: 'row', style: 'gap:6px' }, el('input', { type: 'checkbox', checked: c.auto, onchange: guard(async e => { S.clips = await api('/api/clips/prefs', { method: 'POST', body: { auto: e.target.checked } }); renderRecorder(); }) }),
+      el('b', {}, '🎁 高額ギフトを自動で録画'), status),
+    el('div', { class: 'small muted' }, tiers, '。配信が終わったら1本ずつ保存するか聞きます。'),
+    c.pending.length ? el('div', { class: 'row', style: 'margin-top:6px' }, el('span', { class: 'grow small' }, `確認待ちの録画が ${c.pending.length}本 あります`),
+      el('button', { class: 'btn small primary', onclick: guard(async () => { S.clips = await api('/api/clips/review', { method: 'POST', body: { open: true } }); renderClipReview(); }) }, '確認する')) : null);
+}
+
+// 配信が終わったら出る、自動録画を1本ずつ「保存する／しない」を決める画面
+let reviewShown = '';
+function renderClipReview() {
+  const c = S.clips, old = $('#clipReview');
+  const p = c?.review ? c.pending[0] : null;
+  if (!p) { old?.remove(); reviewShown = ''; return; }
+  const key = p.id + ':' + c.pending.length;
+  if (old && reviewShown === key) return;   // 同じ動画を見ている間は作り直さない（再生が止まらないように）
+  reviewShown = key;
+  const act = (path, msg) => guard(async () => {
+    for (const b of box.querySelectorAll('button')) b.disabled = true;
+    const r = await api(path, { method: 'POST', body: { id: p.id } });
+    S.clips = r.clips; toast(msg(r)); renderRecorder(); renderClipReview();
+  });
+  const giftLine = g => el('div', { class: 'row small' }, el('span', { class: 'muted' }, time(g.at)), el('b', {}, g.nickname), el('span', {}, `${g.giftName} ×${fmt(g.count)}`),
+    el('span', { style: 'color:var(--accent)' }, `1つ ${fmt(g.unitCoins)}コイン`), g.test ? el('span', { class: 'tag test' }, 'テスト') : null);
+  const box = el('div', { class: 'clipBox' },
+    el('div', { class: 'row' }, el('h2', { class: 'grow', style: 'margin:0' }, '🎬 高額ギフトの録画を保存しますか？'), el('span', { class: 'muted' }, `残り ${c.pending.length}本`)),
+    el('video', { src: p.url, controls: true, preload: 'metadata', class: 'clipVideo' }),
+    el('div', {}, p.gifts.map(giftLine)),
+    el('div', { class: 'small muted' }, `長さ ${mmss(p.seconds)}・${(p.size / 1048576).toFixed(1)}MB`),
+    el('div', { class: 'row', style: 'margin-top:10px' },
+      el('button', { class: 'btn primary', onclick: act('/api/clips/keep', r => `保存しました：${r.name}`) }, '💾 保存する'),
+      el('button', { class: 'btn danger', onclick: act('/api/clips/discard', () => '消しました') }, '🗑 保存しない（消す）'),
+      el('span', { class: 'grow' }),
+      el('button', { class: 'btn', onclick: guard(async () => { S.clips = await api('/api/clips/review', { method: 'POST', body: { open: false } }); renderClipReview(); toast('「📡 ライブ」の「ギフト演出の録画」からあとで確認できます'); }) }, 'あとで決める')));
+  const wrap = el('div', { id: 'clipReview' }, box);
+  if (old) old.replaceWith(wrap); else document.body.append(wrap);
+}
+
 // =====================================================================
 // ライブ
 // =====================================================================
 function renderLive() {
   main.append(
-    el('h1', {}, 'ライブ'),
+    pageTitle('ライブ', 'live'),
     el('div', { class: 'card', id: 'conn' }),
-    el('div', { class: 'card' }, el('div', { id: 'stats', class: 'stats' })),
+    el('div', { class: 'card' }, el('div', { id: 'stats', class: 'stats' }),
+      el('div', { class: 'row small muted', style: 'margin-top:6px' }, el('span', { class: 'grow' }, '項目はドラッグで並べ替えられます'),
+        el('button', { id: 'statsReset', class: 'btn small', style: 'display:none', onclick: () => { saveStatOrder(null); renderStats(); } }, '元の並びに戻す'))),
     el('div', { class: 'grid2' },
       el('div', {},
         el('div', { class: 'card' }, el('div', { class: 'row' }, el('h2', { class: 'grow' }, '最近の反応'),
-          select({ '': 'すべて', gift: 'ギフト', like: 'いいね', follow: 'フォロー', share: 'シェア', chat: 'コメント', member: '入室' }, S.feedFilter, e => { S.feedFilter = e.target.value; renderFeed(); })),
+          select({ '': 'すべて', gift: 'ギフト', like: 'いいね', follow: 'フォロー', share: 'シェア', chat: 'コメント', emote: 'スタンプ', member: '入室', changed: '✏️ 名前などが変わった人' }, S.feedFilter, e => { S.feedFilter = e.target.value; renderFeed(); })),
         el('div', { id: 'feed', class: 'feed' })),
         randomCard(null, true),
         recorderCard()),
       el('div', {},
         el('div', { class: 'card' }, el('h2', {}, '目標', el('span', { class: 'small muted', style: 'margin-left:8px;font-weight:normal' }, accountLabel(S.settings.account) + ' 用')), el('div', { id: 'liveGoals' })),
+        el('div', { class: 'card' }, el('div', { class: 'row' }, el('h2', { class: 'grow' }, '🎄 季節の演出'), decoRankButton()),
+          el('div', { class: 'small muted' }, '配信画面の季節の演出に、いま飾られているギフトの順位（誰が何個・何Pt）を出し入れします')),
         el('div', { class: 'card' }, el('div', { class: 'row' }, el('h2', { class: 'grow' }, 'この配信のランキング'),
           select({ coins: 'コイン', likes: 'いいね' }, S.rankBy, e => { S.rankBy = e.target.value; renderLiveRanking(); })), el('div', { id: 'liveRanking' })),
         testPanel(),
@@ -260,26 +395,71 @@ function renderConn() {
       session ? el('span', { class: 'small muted' }, session.mode === 'test' ? el('span', { class: 'tag test' }, 'テスト記録中') : `記録開始 ${dateTime(session.started)}`) : null,
       session?.mode === 'test' ? el('button', { class: 'btn small', onclick: guard(() => api('/api/test-session/end', { method: 'POST' })) }, 'テストを終了') : null),
     S.status.roomTitle ? el('div', { class: 'small muted', style: 'margin-top:6px' }, '配信タイトル：', S.status.roomTitle) : null,
-    st === 'idle' && !S.settings.account ? el('div', { class: 'help' }, 'TikTokのユーザーID（プロフィールの @ の後ろ）を入れて「接続」を押します。配信を開始してから接続してください。ログインやパスワードは不要です。') : null,
+    st === 'idle' && !S.settings.account ? hint('TikTokのユーザーID（@の後ろ）を入れて、配信を始めてから「接続」を押します。', 'start') : null,
   );
 }
 
+// ライブ画面の数字の並び。ドラッグで並べ替えられ、並びはこのPC（このブラウザ）に覚えておく
+const STAT_DEFS = [['coins', 'コイン', true], ['gifts', 'ギフト'], ['likes', 'いいね', true], ['follows', 'フォロー'], ['shares', 'シェア'], ['comments', 'コメント'], ['joins', '入室'], ['newcomers', '初見'], ['gifters', 'ギフトした人'], ['viewers', '同時視聴']];
+const STAT_KEY = 'temalive.statOrder';
+function statOrder() {
+  let o = null; try { o = JSON.parse(localStorage.getItem(STAT_KEY)); } catch { /* 壊れていたら元の並び */ }
+  o = Array.isArray(o) ? o.filter((k, i) => STAT_DEFS.some(d => d[0] === k) && o.indexOf(k) === i) : [];
+  for (const [k] of STAT_DEFS) if (!o.includes(k)) o.push(k);
+  return o;
+}
+function saveStatOrder(o) { try { if (o) localStorage.setItem(STAT_KEY, JSON.stringify(o)); else localStorage.removeItem(STAT_KEY); } catch { /* 保存できなくても並べ替えは効く */ } }
+let statDrag = null;
 function renderStats() {
   const s = $('#stats'); if (!s) return;
-  const c = S.counters;
-  const items = [['コイン', c.coins, true], ['ギフト', c.gifts], ['いいね', c.likes, true], ['フォロー', c.follows], ['シェア', c.shares], ['コメント', c.comments], ['入室', c.joins], ['初見', c.newcomers], ['ギフトした人', c.gifters], ['同時視聴', c.viewers]];
-  s.replaceChildren(...items.map(([k, v, hl]) => el('div', { class: 'stat' + (hl ? ' hl' : '') }, el('div', { class: 'k' }, k), el('div', { class: 'v' }, fmt(v)))));
+  const c = S.counters, order = statOrder();
+  // 並びが変わったときだけ作り直す（数字が増えるたびに作り直すと、ドラッグが途切れる）
+  if ([...s.children].map(x => x.dataset.key).join(',') !== order.join(',')) {
+    s.replaceChildren(...order.map(key => {
+      const [, label, hl] = STAT_DEFS.find(d => d[0] === key);
+      return el('div', {
+        class: 'stat' + (hl ? ' hl' : ''), draggable: 'true', 'data-key': key,
+        ondragstart: e => { statDrag = key; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', key); e.currentTarget.classList.add('dragging'); },
+        ondragend: e => { statDrag = null; e.currentTarget.classList.remove('dragging'); for (const x of s.children) x.classList.remove('dropBefore', 'dropAfter'); },
+        ondragover: e => {
+          if (!statDrag || statDrag === key) return;
+          e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+          const r = e.currentTarget.getBoundingClientRect(), after = e.clientX > r.left + r.width / 2;
+          for (const x of s.children) x.classList.remove('dropBefore', 'dropAfter');
+          e.currentTarget.classList.add(after ? 'dropAfter' : 'dropBefore');
+        },
+        ondragleave: e => e.currentTarget.classList.remove('dropBefore', 'dropAfter'),
+        ondrop: e => {
+          e.preventDefault();
+          if (!statDrag || statDrag === key) return;
+          const r = e.currentTarget.getBoundingClientRect(), after = e.clientX > r.left + r.width / 2;
+          const o = statOrder().filter(k => k !== statDrag);
+          o.splice(o.indexOf(key) + (after ? 1 : 0), 0, statDrag);
+          saveStatOrder(o); statDrag = null; renderStats(); renderStatsReset();
+        },
+      }, el('div', { class: 'k' }, label), el('div', { class: 'v' }));
+    }));
+  }
+  for (const tile of s.children) tile.querySelector('.v').textContent = fmt(c[tile.dataset.key] ?? 0);
+  renderStatsReset();
+}
+// 並べ替えたときだけ「元の並びに戻す」を出す
+function renderStatsReset() {
+  const b = $('#statsReset'); if (!b) return;
+  const custom = statOrder().join(',') !== STAT_DEFS.map(d => d[0]).join(',');
+  b.style.display = custom ? '' : 'none';
 }
 
 function feedItem(e) {
   let what = '', val = '';
   if (e.type === 'gift') { what = `${gname(e.giftId ?? e.gift_id, e.giftName)} ×${fmt(e.count)}`; val = `${fmt(e.coins)}コイン`; }
   else if (e.type === 'like') { what = `いいね ×${fmt(e.count)}`; }
-  else if (e.type === 'chat') what = e.comment ?? '';
+  else if (e.type === 'chat') what = e.emotes?.length ? [e.comment ?? '', ' ', ...e.emotes.map(m => stampImg(m)), sceneTag(e.emotes[0].scene)] : e.comment ?? '';
+  else if (e.type === 'emote') what = [...(e.emotes ?? []).map(m => stampImg(m, 28)), ' ', sceneTag(e.emotes?.[0]?.scene)];
   else what = { follow: 'フォローしました', share: '配信をシェアしました', member: '入室しました' }[e.type] ?? e.type;
   return el('div', { class: 'item' }, el('span', { class: 'time' }, time(e.at)), el('span', { class: 'ico' }, ICON[e.type] ?? '・'),
     el('span', {}, e.visitor ? el('span', { class: 'tag visitor ' + e.visitor.type, style: 'margin-right:6px' }, VISITOR_LABEL[e.visitor.type](e.visitor)) : null,
-      el('span', { class: 'who' }, nm(e.nickname, e.handle), ' '), el('span', { class: 'what' }, what), e.excluded ? el('span', { class: 'tag', style: 'margin-left:6px', title: '「⚙ 設定」の「集計から外すギフト」に当たるため、コイン・個数に数えていません' }, '集計外') : null, e.test ? el('span', { class: 'tag test', style: 'margin-left:6px' }, 'テスト') : null),
+      el('span', { class: 'who' }, nm(e.nickname, e.handle), ' '), changeTags(e.changes), el('span', { class: 'what' }, what), e.excluded ? el('span', { class: 'tag', style: 'margin-left:6px', title: '「⚙ 設定」の「集計から外すギフト」に当たるため、コイン・個数に数えていません' }, '集計外') : null, e.test ? el('span', { class: 'tag test', style: 'margin-left:6px' }, 'テスト') : null),
     el('span', { class: 'val' }, val, e.type === 'gift' && e.id ? randomSwitch(e) : null));
 }
 // ギフトの記録ごとの「🎲 ランダム」スイッチ。オンにすると「ランダムギフトの結果」にメモ欄が出る
@@ -292,7 +472,7 @@ function randomSwitch(e) {
 function randomCard(sessionId, live) {
   const list = el('div', { class: 'rlist' }, el('div', { class: 'muted small' }, '読み込み中…'));
   const card = el('div', { class: 'card randomCard' }, el('h2', {}, '🎲 ランダムギフトの結果'),
-    el('div', { class: 'help' }, 'ランダムギフトとして届いたものがここに並ぶので、何が出たかをメモできます。受信データで見分けられたものは自動で入ります。入らなかったときは、反応の一覧でそのギフトの 🎲 を押すとここに加わります。メモは入力欄から離れると保存されます。'),
+    hint('ランダムギフトで何が出たかをメモできます。', 'random'),
     list);
   const rows = new Map();
   const empty = () => { if (!rows.size) list.replaceChildren(el('div', { class: 'muted small' }, 'まだありません')); };
@@ -341,10 +521,11 @@ function addRecent(e) {
 }
 function renderFeed() {
   const f = $('#feed'); if (!f) return;
-  const list = S.recent.filter(e => !S.feedFilter || e.type === S.feedFilter).slice(0, 100);
+  const list = S.recent.filter(e => !S.feedFilter || e.type === S.feedFilter || (S.feedFilter === 'changed' && e.changes?.length)).slice(0, 100);
   f.replaceChildren(...(list.length ? list.map(feedItem) : [el('div', { class: 'empty' }, '接続すると、ここにギフト・いいね・コメントなどが流れます')]));
 }
 
+const goalResetText = g => g.scope === 'total' ? `「${g.title}」を0からやり直しますか？\n（これまでの配信で数えた分も0になり、いまから数え直します）` : `「${g.title}」を0からやり直しますか？`;
 function goalAdjust(id, body) { return guard(() => api(`/api/goals/${id}/adjust`, { method: 'POST', body })); }
 function renderLiveGoals() {
   const g = $('#liveGoals'); if (!g) return;
@@ -356,8 +537,9 @@ function renderLiveGoals() {
       el('div', { class: 'bar' }, el('div', { style: `width:${p.pct}%` })),
       el('div', { class: 'row' },
         ...[-10, -1, 1, 10].map(d => el('button', { class: 'btn small', onclick: goalAdjust(goal.id, { delta: d }) }, d > 0 ? `+${d}` : String(d))),
-        el('button', { class: 'btn small', onclick: () => { if (confirm(`「${goal.title}」を0からやり直しますか？`)) goalAdjust(goal.id, { reset: true })(); } }, 'リセット'),
-        goal.mode === 'step' && p.level ? el('span', { class: 'small muted' }, `${p.level}回達成`) : null));
+        el('button', { class: 'btn small', onclick: () => { if (confirm(goalResetText(goal))) goalAdjust(goal.id, { reset: true })(); } }, 'リセット'),
+        goal.mode === 'step' && p.level ? el('span', { class: 'small muted' }, `${p.level}回達成`) : null,
+        goal.scope === 'total' ? el('span', { class: 'tag', title: 'リセットするまで、配信をまたいで数え続けます' }, '配信をまたいで') : null));
   }));
 }
 
@@ -377,7 +559,7 @@ function testPanel() {
   const visitor = select({ '': '来訪：自動（はじめての送り主は初見）', new: '来訪：初見として送る', returning: '来訪：久しぶりとして送る', regular: '来訪：常連として送る' }, '', () => {});
   const send = body => guard(async () => { await api('/api/test-event', { method: 'POST', body: { nickname: nick.value || undefined, visitorType: visitor.value || undefined, ...body } }); });
   return el('details', { class: 'card' }, el('summary', {}, '🧪 テスト送信（配信なしでトリガー・目標を試す）'),
-    el('div', { class: 'help' }, '配信に接続していないときは「テスト用の記録」に保存されます。配信中に送ったテストは、トリガーは動きますが、集計やリスナー記録には含まれません。'),
+    hint('テストの分は配信の集計に入りません。', 'live'),
     el('div', { class: 'row', style: 'margin:8px 0' }, '送り主', nick, visitor),
     el('div', { class: 'row', style: 'margin:8px 0' }, 'ギフト', giftName, '単価', coins, '個数', count,
       el('button', { class: 'btn', onclick: () => send({ type: 'gift', giftName: giftName.value, coins: coins.value, count: count.value })() }, '🎁 送る')),
@@ -427,17 +609,18 @@ function profileBar(kind) {
 }
 
 function renderGoals() {
-  main.replaceChildren(el('h1', {}, '目標'), profileBar('目標'));
-  main.append(el('div', { class: 'help' }, '目標の数値は「いま記録中の配信」の集計と連動します。OBSに「ブラウザソース」を追加し、下のURLを貼ると配信画面に目標バーが出ます（幅は目標の設定値、高さ 80〜120 程度、背景は透明）。',
+  main.replaceChildren(pageTitle('目標', 'goals'), profileBar('目標'));
+  main.append(hint('URLをOBSのブラウザソースに貼ると、配信画面に目標バーが出ます。', 'goals',
     el('div', { class: 'row', style: 'margin-top:6px' }, 'すべての目標をまとめて表示：', el('span', { class: 'code' }, origin() + '/overlay/goal'), el('button', { class: 'btn small', onclick: () => copy(origin() + '/overlay/goal') }, 'コピー'))));
   if (goalEditor) { main.append(goalEditorCard()); return; }
-  main.append(el('div', { class: 'row', style: 'margin-bottom:12px' }, el('button', { class: 'btn primary', onclick: () => { goalEditor = { id: uid(), title: 'いいね目標', metric: 'likes', target: 1000, mode: 'step', step: 1000, gift: '', style: {}, isNew: true }; renderGoals(); } }, '＋ 目標を追加')));
+  main.append(el('div', { class: 'row', style: 'margin-bottom:12px' }, el('button', { class: 'btn primary', onclick: () => { goalEditor = { id: uid(), title: 'いいね目標', metric: 'likes', target: 1000, mode: 'step', step: 1000, gift: '', scope: 'session', style: {}, isNew: true }; renderGoals(); } }, '＋ 目標を追加')));
   if (!S.goals.length) main.append(el('div', { class: 'empty card' }, 'まだ目標がありません'));
   for (const g of S.goals) {
     const url = `${origin()}/overlay/goal?id=${g.id}`;
     const p = g.progress ?? { current: 0, target: g.target, pct: 0 };
     main.append(el('div', { class: 'card' },
       el('div', { class: 'row' }, el('h2', { class: 'grow' }, g.title), el('span', { class: 'tag' }, S.meta.goalMetrics?.[g.metric] ?? g.metric), el('span', { class: 'tag' }, g.mode === 'step' ? `達成ごとに +${fmt(g.step)}` : '達成で完了'),
+        el('span', { class: 'tag' }, g.scope === 'total' ? '配信をまたいで（リセットまで）' : 'この配信だけ'),
         el('button', { class: 'btn small', onclick: () => { goalEditor = clone(g); renderGoals(); } }, '編集'),
         el('button', { class: 'btn small danger', onclick: guard(async () => { if (!confirm(`目標「${g.title}」を削除しますか？`)) return; await saveGoals(plainGoals().filter(x => x.id !== g.id)); renderGoals(); }) }, '削除')),
       el('div', { class: 'row small' }, `${fmt(p.current)} / ${fmt(p.target)}（${p.pct}%）`),
@@ -460,6 +643,8 @@ function goalEditorCard() {
       field('タイトル', bind('title')),
       field('数えるもの', select(S.meta.goalMetrics ?? {}, g.metric, e => { g.metric = e.target.value; giftRow.style.display = g.metric === 'gift' ? '' : 'none'; })),
       field('目標値', bind('target', 'number', { min: 1 })),
+      field('数える範囲', select({ session: 'この配信だけ（配信ごとに0から）', total: '配信をまたいで（リセットするまで数え続ける）' }, g.scope ?? 'session', e => { g.scope = e.target.value; }),
+        '配信をまたぐときは、保存した時点から数え始めます'),
       field('達成したら', select({ once: '達成で完了（バーは満タンのまま）', step: '次の目標へ進む（自動で目標値を上げる）' }, g.mode, e => { g.mode = e.target.value; stepRow.style.display = g.mode === 'step' ? '' : 'none'; })),
       stepRow, giftRow),
     el('h3', {}, '表示（OBSのブラウザソース）'),
@@ -467,7 +652,7 @@ function goalEditorCard() {
       field('表示する文字', sbind('template', 'text', '{title} {current} / {target}'), '{title} {current} {target} {pct} {remaining} が使えます'),
       field('バーの色', sbind('bar', 'color', '#ff4f8b')), field('背景の色', sbind('bg', 'color', '#1d1a2b')), field('文字の色', sbind('text', 'color', '#ffffff')),
       field('幅（px）', sbind('width', 'number', 600))),
-    el('div', { class: 'help' }, '目標の達成をきっかけにSEや動画を出したいときは、「⚡ トリガー」で「目標の達成」を選んでください。'),
+    hint('達成したときに音や演出を出すには「⚡ トリガー」で「目標の達成」を選びます。'),
     el('div', { class: 'row' },
       el('button', { class: 'btn primary', onclick: guard(async () => { const { isNew, progress, ...clean } = g; const list = plainGoals(); const i = list.findIndex(x => x.id === clean.id); if (i >= 0) list[i] = clean; else list.push(clean); await saveGoals(list); goalEditor = null; toast('目標を保存しました'); renderGoals(); }) }, '保存'),
       el('button', { class: 'btn', onclick: () => { goalEditor = null; renderGoals(); } }, 'キャンセル')));
@@ -492,9 +677,9 @@ function triggerSummary(t) {
 }
 
 function renderTriggers() {
-  main.replaceChildren(el('h1', {}, 'トリガー'), profileBar('トリガー'));
+  main.replaceChildren(pageTitle('トリガー', 'triggers'), profileBar('トリガー'));
   if (triggerEditor) { main.append(triggerEditorCard()); return; }
-  main.append(el('div', { class: 'help' }, '「どの反応で」「何をするか」を決めます。OBSの操作には「⚙ 設定」でOBSとの接続が必要です。SE・動画は、OBSのシーンにメディアソースとして追加し、普段は非表示（目のアイコンをオフ）にしておくのがおすすめです。'),
+  main.append(hint('「どの反応で」「何をするか」を決めます。', 'triggers'),
     el('div', { class: 'row', style: 'margin-bottom:12px' }, el('button', { class: 'btn primary', onclick: () => { triggerEditor = { id: uid(), name: '新しいトリガー', enabled: true, event: 'gift', gift: '', minCoins: 0, perCount: false, maxRepeat: 10, every: 100, keyword: '', keywordMode: 'contains', goalId: '', cooldown: 0, queue: true, actions: [{ type: 'obs_source', scene: '', source: '', duration: 0, restart: true }], isNew: true }; renderTriggers(); } }, '＋ トリガーを追加')));
   if (!S.triggers.length) main.append(el('div', { class: 'empty card' }, 'まだトリガーがありません'));
   for (const t of S.triggers) {
@@ -608,8 +793,8 @@ async function renderMedia() {
     toast('追加しました'); renderMedia();
   }) });
   const list = el('div');
-  main.replaceChildren(el('h1', {}, '素材ファイル'),
-    el('div', { class: 'help' }, 'OBSのシーンを作らなくても、ここに入れた音声・動画・画像を「アラート画面」で再生できます。OBSにブラウザソースを1つ追加して、次のURLを貼ってください（幅1920・高さ1080、「OBSで音声を制御する」をオンにすると音量をOBSで調整できます）。',
+  main.replaceChildren(pageTitle('素材ファイル', 'media'),
+    hint('ここに入れた音声・動画・画像を、下のURLのアラート画面で出せます（幅1920・高さ1080）。', 'media',
       el('div', { class: 'row', style: 'margin-top:6px' }, el('span', { class: 'code' }, alertsUrl), el('button', { class: 'btn small', onclick: () => copy(alertsUrl) }, 'コピー'), el('button', { class: 'btn small', onclick: () => window.open(alertsUrl, '_blank') }, 'プレビュー'))),
     el('div', { class: 'card' }, el('div', { class: 'row' }, el('h2', { class: 'grow' }, 'ファイル一覧'), fileInput,
       window.livedeck ? el('button', { class: 'btn', onclick: () => window.livedeck.openMediaFolder() }, 'フォルダを開く') : null,
@@ -632,7 +817,7 @@ async function renderMedia() {
 let historyMode = 'live';
 let historyAccount = '';
 async function renderHistory() {
-  main.replaceChildren(el('h1', {}, '配信履歴'));
+  main.replaceChildren(pageTitle('配信履歴', 'history'));
   const box = el('div', { class: 'card' });
   const accSel = el('select', { onchange: e => { historyAccount = e.target.value; renderHistory(); } }, el('option', { value: '' }, 'すべてのアカウント'));
   main.append(el('div', { class: 'row', style: 'margin-bottom:12px' }, select({ live: '配信の記録', test: 'テストの記録', '': 'すべて' }, historyMode, e => { historyMode = e.target.value; renderHistory(); }), accSel), box);
@@ -758,23 +943,24 @@ async function renderListeners() {
   if (LQ.account == null) LQ.account = accounts[0]?.account ?? '';
   const box = el('div', { class: 'card' });
   const search = el('input', { type: 'search', placeholder: '名前・@IDで検索', value: LQ.q, style: 'width:240px', oninput: e => { LQ.q = e.target.value; clearTimeout(search.t); search.t = setTimeout(draw, 250); } });
-  main.replaceChildren(el('h1', {}, 'リスナー名簿'),
+  main.replaceChildren(pageTitle('リスナー名簿', 'listeners'),
     el('div', { class: 'row', style: 'margin-bottom:12px' },
       select({ '': 'すべてのアカウント', ...Object.fromEntries(accounts.map(a => [a.account, '@' + a.account])) }, LQ.account, e => { LQ.account = e.target.value; draw(); }),
       search,
-      select({ coins: 'コインが多い順', likes: 'いいねが多い順', gifts: 'ギフトが多い順', comments: 'コメントが多い順', sessions: '来訪回数が多い順', last: '最近来た順', first: '新しく来た順', follow: 'フォローが古い順', heart: 'ハートミーが古い順', member: 'メンバーLvが高い順', gifter: 'ギフターLvが高い順' }, LQ.sort, e => { LQ.sort = e.target.value; draw(); }),
+      select({ coins: 'コインが多い順', likes: 'いいねが多い順', gifts: 'ギフトが多い順', comments: 'コメントが多い順', sessions: '来訪回数が多い順', last: '最近来た順', first: '新しく来た順', follow: 'フォローが古い順', heart: 'ハートミーが古い順', member: 'メンバーLvが高い順', gifter: 'ギフターLvが高い順', emotes: 'スタンプが多い順' }, LQ.sort, e => { LQ.sort = e.target.value; draw(); }),
       el('span', { class: 'grow' }),
       el('a', { class: 'btn', href: '/api/listeners/csv?account=' + encodeURIComponent(LQ.account), download: '' }, 'CSVで保存')),
     box);
   async function draw() {
     const { listeners } = await api(`/api/listeners?account=${encodeURIComponent(LQ.account)}&q=${encodeURIComponent(LQ.q)}&sort=${LQ.sort}`);
     if (!listeners.length) { box.replaceChildren(el('div', { class: 'empty' }, LQ.q ? '見つかりませんでした' : 'まだリスナーの記録がありません（配信に接続すると記録されます。テスト送信は含みません）')); return; }
-    box.replaceChildren(el('div', { class: 'help' }, '「フォロー」「ハートミー」（何日たったか）と「メンバーLv」「ギフターLv」は、この表で直接入れられます。入れて Enter を押すか、ほかの所を押すと保存されます。日数は毎日自動で増えます。配信中に分かったものは自動で入ります。'),
+    box.replaceChildren(hint('フォロー・ハートミー（日数）とレベルは、表の中で直接入れられます。', 'listeners'),
       el('div', { class: 'tableScroll', style: 'max-height:none' }, el('table', { class: 'roster' },
-      el('tr', {}, el('th', {}, ''), el('th', {}, '名前'), ...['コイン', 'ギフト', 'いいね', 'コメント', '来訪'].map(h => el('th', { class: 'num' }, h)), ...['フォロー（日）', 'ハートミー（日）', 'メンバーLv', 'ギフターLv'].map(h => el('th', { class: 'num rosterHead' }, h)), el('th', {}, '最終来訪')),
+      el('tr', {}, el('th', {}, ''), el('th', {}, '名前'), el('th', { title: 'よく使うスタンプ（多い順に3つ）' }, 'よく使うスタンプ'), ...['コイン', 'ギフト', 'いいね', 'コメント', '来訪'].map(h => el('th', { class: 'num' }, h)), ...['フォロー（日）', 'ハートミー（日）', 'メンバーLv', 'ギフターLv'].map(h => el('th', { class: 'num rosterHead' }, h)), el('th', {}, '最終来訪')),
       listeners.map(l => el('tr', { class: 'click', onclick: () => renderListener(l.account, l.user_id) },
         el('td', { style: 'width:36px' }, avatar(l.avatar)),
         el('td', {}, el('b', {}, nm(l.nickname, l.handle)), el('div', { class: 'small muted' }, l.handle ? '@' + l.handle : '', !LQ.account ? `（@${l.account} の配信）` : '', l.note ? ' 📝' : '')),
+        el('td', { class: 'stamps' }, (l.topEmotes ?? []).map(m => el('span', { class: 'stampN' }, stampImg(m), el('span', { class: 'small muted' }, '×' + fmt(m.n))))),
         [l.coins, l.gifts, l.likes, l.comments, l.sessions].map(v => el('td', { class: 'num' }, fmt(v))),
         ['follow', 'heart', 'member', 'gifter'].map(k => el('td', { class: 'num' }, rosterInput(l, k))),
         el('td', { class: 'small' }, dateTime(l.last_seen)))))));
@@ -845,12 +1031,20 @@ function listenerInfoCard(account, user, p, levels) {
   const kindName = { member: 'メンバー', gifter: 'ギフター' };
   return el('div', { class: 'card' },
     el('div', { class: 'row' }, el('h2', { class: 'grow', style: 'margin:0' }, 'リスナー情報'), p.follow_status != null ? el('span', { class: 'tag' }, FOLLOW_STATUS[p.follow_status] ?? '') : null),
-    el('div', { class: 'help' }, '配信の記録から分かるものは自動で入ります。それより前のことは手で入れてください。日付か「今日で○日」のどちらかを入れれば、もう一方は自動で計算されます。日数は毎日自動で増えます。'),
+    hint('記録より前のことは手で入れます。日付か日数のどちらかを入れれば、もう一方は自動で入ります。', 'listeners'),
     el('table', { class: 'infoTable' }, [follow, heart, member, gifter].map(r => r.row)),
     el('div', { class: 'row', style: 'margin-top:8px' }, el('button', { class: 'btn primary', onclick: save }, '保存')),
     levels.length ? el('details', { style: 'margin-top:10px' }, el('summary', { class: 'small' }, `レベルの記録（${levels.length}件）`),
       el('table', {}, el('tr', {}, el('th', {}, '日時'), el('th', {}, '種類'), el('th', { class: 'num' }, 'レベル'), el('th', {}, '')),
         levels.map(l => el('tr', {}, el('td', { class: 'small' }, dateTime(l.at)), el('td', {}, kindName[l.kind] ?? l.kind), el('td', { class: 'num' }, 'Lv ' + l.level), el('td', { class: 'small muted' }, SRC_NAME[l.src] ?? ''))))) : null);
+}
+
+// よく使うスタンプ（多い順）。スーパーファン・ファンクラブ用には印を付ける
+function emoteCard(list) {
+  if (!list.length) return null;
+  return el('div', { class: 'card' }, el('h2', {}, '✨ よく使うスタンプ'),
+    hint('多い順です。スーパーファン・ファンクラブのスタンプには印が付きます。'),
+    el('div', { class: 'stampGrid' }, list.map(m => el('div', { class: 'stampCell' }, stampImg(m, 48), el('b', {}, '×' + fmt(m.n)), sceneTag(m.scene)))));
 }
 
 async function renderListener(account, user) {
@@ -863,7 +1057,13 @@ async function renderListener(account, user) {
     el('div', { class: 'card' }, el('div', { class: 'stats' },
       [['累計コイン', fmt(t.coins)], ['ギフト', fmt(t.gifts)], ['いいね', fmt(t.likes)], ['コメント', fmt(t.comments)], ['フォロー', fmt(t.follows)], ['シェア', fmt(t.shares)], ['来訪した配信', fmt(t.sessions)], ['初来訪', dateTime(p.first_seen)], ['最終来訪', dateTime(p.last_seen)]]
         .map(([k, v]) => el('div', { class: 'stat' }, el('div', { class: 'k' }, k), el('div', { class: 'v', style: 'font-size:16px' }, v))))),
+    p.bio ? el('div', { class: 'card bio' }, el('div', { class: 'small muted' }, 'プロフィール（最後に届いたもの）'), el('div', { style: 'white-space:pre-wrap' }, p.bio)) : null,
     listenerInfoCard(account, user, p, d.levels ?? []),
+    emoteCard(d.emotes ?? []),
+    d.changes?.length ? el('div', { class: 'card' }, el('h2', {}, `✏️ ID・名前・アイコン・プロフィールの変更（${d.changes.length}件）`),
+      el('table', {}, el('tr', {}, el('th', {}, '気づいた日時'), el('th', {}, '項目'), el('th', {}, '前'), el('th', {}, '後')),
+        d.changes.map(c => el('tr', {}, el('td', { class: 'small' }, dateTime(c.at)), el('td', {}, CHANGE_NAME[c.field] ?? c.field),
+          ...[c.old, c.new].map(v => el('td', { class: c.field === 'bio' ? 'small' : '' }, c.field === 'avatar' ? avatar(v) : c.field === 'handle' ? '@' + v : v)))))) : null,
     el('div', { class: 'card' }, el('h2', {}, 'メモ'), note, el('div', { class: 'row', style: 'margin-top:8px' },
       el('button', { class: 'btn', onclick: guard(async () => { await api('/api/listeners/note', { method: 'POST', body: { account, user, note: note.value } }); toast('メモを保存しました'); }) }, 'メモを保存'),
       el('span', { class: 'grow' }),
@@ -896,7 +1096,7 @@ function renderSettings() {
   const key = el('input', { type: 'password', placeholder: S.settings.hasSignApiKey ? '（保存済み・変更するときだけ入力）' : '任意', style: 'width:320px' });
   const overlay = (label, path) => el('div', { class: 'row', style: 'margin:6px 0' }, el('span', { style: 'width:170px' }, label), el('span', { class: 'code' }, origin() + path), el('button', { class: 'btn small', onclick: () => copy(origin() + path) }, 'コピー'));
   const saveFlag = k => guard(async e => { S.settings = await api('/api/settings', { method: 'POST', body: { [k]: e.target.checked } }); toast('保存しました'); });
-  main.replaceChildren(el('h1', {}, '設定'),
+  main.replaceChildren(pageTitle('設定', 'settings'),
     el('div', { class: 'card' }, el('div', { class: 'row' }, el('h2', { class: 'grow' }, 'OBSとの接続'), el('span', { id: 'obsPill' })),
       el('div', { id: 'obsErr', class: 'small', style: 'color:var(--err)' }),
       el('div', { class: 'help' }, el('ol', {},
@@ -910,7 +1110,7 @@ function renderSettings() {
     el('div', { class: 'card' }, el('h2', {}, 'TikTok LIVEとの接続'),
       el('div', { class: 'row', style: 'margin:6px 0' }, el('label', { class: 'check' }, el('input', { type: 'checkbox', checked: !!S.settings.autoReconnect, onchange: saveFlag('autoReconnect') }), '接続が切れたら自動で再接続する（同じ配信の記録を続けます）')),
       el('div', { class: 'row', style: 'margin:6px 0' }, el('label', { class: 'check' }, el('input', { type: 'checkbox', checked: !!S.settings.saveComments, onchange: saveFlag('saveComments') }), 'コメントの本文を保存する（オフでも件数は記録します）')),
-      el('div', { class: 'help' }, 'このアプリは非公式の接続ライブラリ（tiktok-live-connector）と、その署名サービス（Euler Stream）を使って配信の通知を受け取ります。混雑時に「利用回数制限」で接続できないときは、Euler Stream で取得したAPIキーを入れると改善することがあります。'),
+      hint('「利用回数制限」で接続できないときに入れます（入れなくても使えます）。', 'settings'),
       el('div', { class: 'row' }, field('Euler Stream APIキー（任意）', key),
         el('button', { class: 'btn', style: 'align-self:flex-end', onclick: guard(async () => { S.settings = await api('/api/settings', { method: 'POST', body: { signApiKey: key.value } }); toast(key.value ? 'APIキーを保存しました' : 'APIキーを削除しました'); renderSettings(); }) }, key.placeholder.startsWith('（保存済み') ? '保存（空欄で削除）' : '保存'))),
     el('div', { class: 'card' }, el('h2', {}, 'OBS用のURL（ブラウザソースに貼り付け）'),
@@ -919,7 +1119,7 @@ function renderSettings() {
       overlay('ギフト・コメントの流れ', '/overlay/feed'),
       overlay('ギフトランキング', '/overlay/ranking?by=coins&max=5'),
       overlay('いいねランキング', '/overlay/ranking?by=likes&max=5'),
-      el('div', { class: 'small muted' }, '個別の目標バーのURLは「🎯 目標」にあります。このアプリを起動している間だけ表示されます。ランキングは max= の数字で表示する人数（最大20）を変えられます。')),
+      el('div', { class: 'small muted' }, 'このアプリを起動している間だけ表示されます。目標ごとのURLは「🎯 目標」にあります。')),
     giftNamesCard(),
     excludeCard(),
     welcomeCard(),
@@ -940,13 +1140,13 @@ function renderSettings() {
 }
 
 function jarCard({ onUrl, onPreview } = {}) {
-  const o = { shape: 'pot', overflow: true, max: 250, size: 1, label: 'none', only: '' };
+  const o = { shape: 'pot', overflow: true, max: 0, size: 1, label: 'none', only: '' };
   const url = el('span', { class: 'code' });
   const only = el('input', { type: 'text', placeholder: '空欄ですべてのギフト', style: 'width:220px', oninput: e => { o.only = e.target.value; update(); } });
   function update() {
     const p = new URLSearchParams({ shape: o.shape });
     if (!o.overflow && o.shape !== 'none') p.set('overflow', '0');
-    if (o.max !== 250) p.set('max', o.max);
+    if (o.max > 0) p.set('max', o.max);
     if (o.size !== 1) p.set('size', o.size);
     if (o.label !== 'none') p.set('label', o.label);
     if (o.only.trim()) p.set('only', o.only.split(/[,、]/).map(x => x.trim()).filter(Boolean).join(','));
@@ -955,11 +1155,11 @@ function jarCard({ onUrl, onPreview } = {}) {
   }
   update();
   return el('div', { class: 'card' }, el('h2', {}, '🫙 ギフトが積み重なる演出'),
-    el('div', { class: 'help' }, '投げられたギフトの画像が、壺や金魚鉢などの中に落ちて転がり、積み重なります。いっぱいになると、ふちからあふれて外にこぼれます（こぼれたものは床に積もるか、画面の外へ転がっていきます）。高いギフトほど大きく、落ちると中身が跳ねます。OBSのブラウザソースに下のURLを貼ってください（おすすめの大きさ：幅700 × 高さ700。こぼれたものを見せるなら横に広めに）。中身は配信の記録から作り直すので、OBSやアプリを再起動しても消えません。新しい配信を始めると空になります。'),
+    hint('ギフトが容器に落ちて積み重なり、あふれると画面いっぱいまで積もります（おすすめ 700×700）。', 'effects'),
     el('div', { class: 'row', style: 'margin:8px 0;flex-wrap:wrap' },
       field('容器', select({ pot: '壺', bowl: '金魚鉢', jar: '瓶', tank: '水槽', none: '容器なし（画面の下に積もる）' }, o.shape, e => { o.shape = e.target.value; update(); })),
       field('いっぱいになったら', select({ yes: '外にあふれてこぼれる', no: 'こぼさずに口の上へ積む' }, 'yes', e => { o.overflow = e.target.value === 'yes'; update(); })),
-      field('表示する最大の個数', el('input', { type: 'number', min: 10, max: 600, value: o.max, style: 'width:90px', oninput: e => { o.max = Number(e.target.value) || 250; update(); } }), '超えると、こぼれたもの→古いものの順に消えます'),
+      field('表示する最大の個数', el('input', { type: 'number', min: 10, max: 2000, placeholder: '画面いっぱいまで', style: 'width:130px', oninput: e => { o.max = Number(e.target.value) || 0; update(); } }), '空欄なら画面いっぱいまで積もります。画面の上まで埋まったら（または数を超えたら）、こぼれたもの→古くて安いものの順に消えます'),
       field('大きさ', select({ '0.7': '小さめ', '1': 'ふつう', '1.4': '大きめ' }, '1', e => { o.size = Number(e.target.value); update(); })),
       field('合計の表示', select({ none: 'なし', count: 'ギフトの個数', coins: 'コイン数' }, o.label, e => { o.label = e.target.value; update(); })),
       field('入れるギフト', el('div', { class: 'row' }, only, giftPicker(only)))),
@@ -968,8 +1168,19 @@ function jarCard({ onUrl, onPreview } = {}) {
     el('div', { class: 'small muted', style: 'margin-top:6px' }, '画像はTikTokから届いたものを使います。右の「テストで送る」で試せます。'));
 }
 
+// 季節の演出の「飾りランキング」を出す・消すスイッチ（どこに置いても同じ状態を表す）
+function decoRankButton() {
+  const b = el('button', { class: 'btn decoRankBtn', onclick: guard(async () => { const r = await api('/api/deco/rank', { method: 'POST', body: { show: !S.decoRank } }); S.decoRank = r.show; refreshDecoRankButtons(); }) });
+  paintDecoRank(b);
+  return b;
+}
+function paintDecoRank(b) {
+  b.textContent = S.decoRank ? '🏆 飾りランキングを消す' : '🏆 飾りランキングを画面に出す';
+  b.classList.toggle('primary', !!S.decoRank);
+}
+function refreshDecoRankButtons() { for (const b of document.querySelectorAll('.decoRankBtn')) paintDecoRank(b); }
 function decoCard({ onUrl, onPreview } = {}) {
-  const o = { design: 'tree', color: 'green', spin: '1', goal: 100, max: 60, size: 1, pixel: true, fx: true, top: true, label: 'none', only: '' };
+  const o = { design: 'tree', color: 'green', spin: '1', goal: 100, max: 60, size: 1, pixel: true, fx: true, top: true, pile: true, label: 'none', only: '' };
   const url = el('span', { class: 'code' });
   const only = el('input', { type: 'text', placeholder: '空欄ですべてのギフト', style: 'width:220px', oninput: e => { o.only = e.target.value; update(); } });
   function update() {
@@ -982,6 +1193,7 @@ function decoCard({ onUrl, onPreview } = {}) {
     if (!o.pixel) p.set('pixel', '0');
     if (!o.fx) p.set('fx', '0');
     if (!o.top) p.set('top', '0');
+    if (!o.pile) p.set('pile', '0');
     if (o.label !== 'none') p.set('label', o.label);
     if (o.only.trim()) p.set('only', o.only.split(/[,、]/).map(x => x.trim()).filter(Boolean).join(','));
     url.textContent = origin() + '/overlay/deco?' + p;
@@ -990,13 +1202,14 @@ function decoCard({ onUrl, onPreview } = {}) {
   update();
   const yesNo = (key, yes, no) => select({ yes, no }, o[key] ? 'yes' : 'no', e => { o[key] = e.target.value === 'yes'; update(); });
   return el('div', { class: 'card' }, el('h2', {}, '🎄 季節の演出（ギフトを飾る）'),
-    el('div', { class: 'help' }, '投げられたギフトが、ドット絵の飾りになって季節のオブジェに飾られていきます（テスト版）。クリスマスツリーとケーキはゆっくり回ります。その配信でいちばん高いギフトが、いちばん上に飾られます。誕生日ケーキは、ギフトがたまるほどロウソクに火がつき、9本そろうと花火が上がります。OBSのブラウザソースに下のURLを貼ってください（おすすめの大きさ：幅600 × 高さ800）。中身は「ギフトが積み重なる演出」と同じ記録を使います。新しい配信を始めると空になります。'),
+    hint('ギフトがドット絵の飾りになって季節のオブジェに飾られます（おすすめ 600×800）。', 'effects'),
     el('div', { class: 'row', style: 'margin:8px 0;flex-wrap:wrap' },
       field('デザイン', select({ tree: '🎄 クリスマスツリー', newyear: '🎍 お正月（熊手）', valentine: '🍫 バレンタイン（チョコの箱）', sakura: '🌸 桜', tanabata: '🎋 七夕（笹）', halloween: '🎃 ハロウィン（かぼちゃのバケツ）', cake: '🎂 誕生日ケーキ' }, o.design, e => { o.design = e.target.value; update(); })),
       field('ツリーの色', select({ green: 'みどり', dark: 'こい緑', snow: '雪化粧' }, o.color, e => { o.color = e.target.value; update(); })),
       field('回転（ツリー・ケーキ）', select({ 0: '止める', 1: 'ゆっくり', 2: 'ふつう' }, o.spin, e => { o.spin = e.target.value; update(); })),
       field('ロウソクが全部つくギフト数（ケーキ）', el('input', { type: 'number', min: 5, max: 100000, value: o.goal, style: 'width:90px', oninput: e => { o.goal = Number(e.target.value) || 100; update(); } })),
-      field('飾る最大の個数', el('input', { type: 'number', min: 10, max: 200, value: o.max, style: 'width:90px', oninput: e => { o.max = Number(e.target.value) || 60; update(); } }), '超えると、古い飾りから入れ替わります'),
+      field('飾る最大の個数', el('input', { type: 'number', min: 10, max: 200, value: o.max, style: 'width:90px', oninput: e => { o.max = Number(e.target.value) || 60; update(); } }), '超えると、古くて安い飾りから入れ替わります（高いギフトほど長く残ります）'),
+      field('入れ替わった飾り', yesNo('pile', '下に落ちて積もる（画面いっぱいまで）', 'その場で消える')),
       field('飾りの大きさ', select({ '0.7': '小さめ', '1': 'ふつう', '1.4': '大きめ' }, '1', e => { o.size = Number(e.target.value); update(); })),
       field('ギフトの絵', yesNo('pixel', 'ドット絵風にする', 'そのまま')),
       field('雪・花びらなど', yesNo('fx', '舞わせる', '舞わせない')),
@@ -1005,6 +1218,8 @@ function decoCard({ onUrl, onPreview } = {}) {
       field('飾るギフト', el('div', { class: 'row' }, only, giftPicker(only)))),
     el('div', { class: 'row' }, url, el('button', { class: 'btn small', onclick: () => copy(url.textContent) }, 'コピー'), onPreview ? el('button', { class: 'btn small', onclick: () => onPreview(url.textContent) }, '👁 プレビューで見る') : null, el('span', { class: 'grow' }),
       el('button', { class: 'btn', onclick: guard(async () => { if (!confirm('飾りをすべて外しますか？（「ギフトが積み重なる演出」の中身も空になります。記録は消えません）')) return; await api('/api/jar/clear', { method: 'POST' }); toast('飾りを外しました'); }) }, '飾りを外す')),
+    el('div', { class: 'row', style: 'margin-top:10px' }, decoRankButton(),
+      el('span', { class: 'small muted grow' }, '飾られているギフトの、送った人ごとの順位です（1コイン＝1Pt）。')),
     el('div', { class: 'small muted', style: 'margin-top:6px' }, '右の「テストで送る」で試せます。'));
 }
 
@@ -1028,8 +1243,8 @@ function renderEffects() {
   const deco = decoCard({ onUrl: u => show(u), onPreview: u => show(u, true) });
   const jar = jarCard({ onUrl: () => {}, onPreview: u => show(u, true) });
   show(deco.querySelector('.code').textContent, true);
-  main.append(el('h1', {}, 'ギフト演出'),
-    el('div', { class: 'help', style: 'margin-bottom:12px' }, 'ギフトに合わせてOBSに出す演出です。左で見た目を決めて、URLをOBSのブラウザソースに貼ってください。右で実際の動きを確かめられます。SE・動画・シーン切り替えは「⚡ トリガー」で設定します。'),
+  main.append(pageTitle('ギフト演出', 'effects'),
+    hint('左で見た目を決めてURLをOBSに貼り、右で動きを確かめます。', 'effects'),
     el('div', { class: 'grid2' },
       el('div', {}, deco, jar),
       el('div', { class: 'fxSide' },
@@ -1050,7 +1265,7 @@ function fxTestSend() {
   });
   return el('div', { style: 'margin-top:10px' },
     el('div', { class: 'row' }, pick, count, el('button', { class: 'btn', onclick: send }, '🎁 テストで送る')),
-    el('div', { class: 'small muted', style: 'margin-top:6px' }, '配信していないときはテスト用の記録に入ります。配信中に送ると、OBSの演出にも出ます（URLに test=0 を付けると、配信中のテストは出ません）。'));
+    el('div', { class: 'small muted', style: 'margin-top:6px' }, '配信中に送ると、OBSの演出にも出ます（URLに test=0 を付けると出ません）。'));
 }
 
 /** ギフト画像（小さな写しを使う。取れなければ元の画像） */
@@ -1075,11 +1290,11 @@ function giftNamesCard() {
   const collect = el('input', { type: 'checkbox', checked: !!S.settings.collectGiftNames, disabled: !window.livedeck,
     onchange: guard(async e => { S.settings = await api('/api/settings', { method: 'POST', body: { collectGiftNames: e.target.checked } }); toast(e.target.checked ? '配信に接続している間、日本語名を集めます' : '日本語名の自動収集を止めました'); }) });
   return el('div', { class: 'card', id: 'giftNamesCard' }, el('h2', {}, '🈁 ギフトの日本語名'),
-    el('div', { class: 'help' }, 'TikTokのギフト名は英語で届きます。ここに日本語の名前を入れておくと、ライブ画面・履歴・OBSの表示・アラートの {gift} がその名前になります。トリガーや目標、集計から外すギフトの指定にも、英語名と同じように使えます。空欄なら届いた名前のまま表示します。'),
+    hint('英語で届くギフト名に、日本語の名前を付けられます。', 'giftnames'),
     el('label', { class: 'row', style: 'margin:8px 0;gap:8px;align-items:flex-start' }, collect, el('div', {},
       el('div', { style: 'font-weight:700' }, 'TikTok公式のライブ画面から自動で集める'),
       el('div', { class: 'small muted' }, window.livedeck
-        ? '配信に接続している間、見えないところで公式のライブ画面（日本語表示・ログインなし・映像と音なし）を開き、コメント欄に出たギフトの日本語名を、ギフトの画像で照合して空欄に入れます。手で入れた名前は変えません。集まるのは実際に投げられたギフトだけです。公式画面を1つ開いている状態なので、視聴者の数に1人入る可能性があります。TikTokが画面の作りを変えると集められなくなることがあります。'
+        ? '配信中に投げられたギフトの日本語名を、空欄だけに自動で入れます（手で入れた名前は変えません）。'
         : 'この機能はアプリ版（インストールしたTemaLive）でだけ使えます。'))),
     box,
     el('div', { class: 'row', style: 'margin-top:8px' }, el('span', { class: 'grow' }),
@@ -1094,7 +1309,7 @@ function giftNamesCard() {
 function excludeCard() {
   const input = el('input', { type: 'text', value: S.settings.excludedGifts ?? '', placeholder: '例: Rose, 5655', style: 'width:320px' });
   return el('div', { class: 'card' }, el('h2', {}, '集計から外すギフト'),
-    el('div', { class: 'help' }, '演出用やお試しのギフトなど、数えたくないギフトを指定します。指定したギフトは記録には残りますが、コイン・ギフト数・ランキング・目標には数えません（トリガーは動きます）。過去の配信の集計にもさかのぼって反映され、外せば元に戻ります。なお、ファンクラブのポイントのために複数のギフトを同時に送る人もいるので、同時に届いたからといって重複とは限りません。'),
+    hint('ここに入れたギフトは記録には残りますが、コイン・個数・目標に数えません。', 'settings'),
     el('div', { class: 'row', style: 'margin:8px 0' },
       field('ギフト名またはID（カンマ区切り）', el('div', { class: 'row' }, input, giftPicker(input))),
       el('button', { class: 'btn primary', style: 'align-self:flex-end', onclick: guard(async () => {
@@ -1108,7 +1323,7 @@ function welcomeCard() {
   const visits = el('input', { type: 'number', min: 2, max: 1000, value: w.regularVisits, style: 'width:80px' });
   const days = el('input', { type: 'number', min: 1, max: 3650, value: w.returningDays, style: 'width:80px' });
   return el('div', { class: 'card' }, el('h2', {}, '初見・常連の判定'),
-    el('div', { class: 'help' }, 'その配信で最初に反応した人を、今までの配信の記録と照らし合わせて「初見」「久しぶり」「常連」に分けます。テスト送信や、この配信より前の記録が無い人はすべて「初見」です。同じ人が両方に当てはまるときは「久しぶり」を優先します。'),
+    hint('その配信で最初に反応した人を、過去の記録から「初見」「久しぶり」「常連」に分けます。', 'listeners'),
     el('div', { class: 'row', style: 'margin:8px 0' },
       field('常連とみなす来訪回数', el('span', {}, '過去 ', visits, ' 回以上')),
       field('久しぶりとみなす日数', el('span', {}, days, ' 日以上来ていない')),
@@ -1159,7 +1374,7 @@ function portableCard() {
         }) }, '読み込む'))));
   });
   return el('div', { class: 'card' }, el('h2', {}, '設定の書き出し・読み込み'),
-    el('div', { class: 'help' }, '今選んでいるアカウント（' + accountLabel(S.settings.account) + '）の目標・トリガーと、素材を1つのファイルにまとめます。読み込むと、今選んでいるアカウントに入ります。パソコンの引っ越しや、他の配信者に設定のひな形を渡すときに使えます。パスワード・APIキー・TikTokのID・配信の記録は入りません。'),
+    hint('今選んでいるアカウント（' + accountLabel(S.settings.account) + '）の目標・トリガーと素材を、1つのファイルにまとめます。', 'settings'),
     el('div', { class: 'row', style: 'margin-top:8px' },
       el('label', { class: 'check' }, withMedia, '素材ファイル（SE・動画）も含める'), el('span', { class: 'grow' }),
       el('button', { class: 'btn', onclick: download }, '書き出す'),

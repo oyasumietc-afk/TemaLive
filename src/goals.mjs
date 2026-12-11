@@ -18,6 +18,8 @@ export function sanitizeGoal(g = {}) {
     gift: str(g.gift, 200),
     target: clampInt(g.target, 1, 1e12, 1000),
     mode: ['once', 'step'].includes(g.mode) ? g.mode : 'once',
+    // session: いま記録中の配信だけで数える / total: 配信をまたいで、リセットするまで数え続ける
+    scope: g.scope === 'total' ? 'total' : 'session',
     step: clampInt(g.step, 1, 1e12, clampInt(g.target, 1, 1e12, 1000)),
     style: {
       bar: color(g.style?.bar, '#ff4f8b'), bg: color(g.style?.bg, '#1d1a2b'), text: color(g.style?.text, '#ffffff'),
@@ -45,26 +47,25 @@ export function metricValue(goal, c) {
   return Number(c[goal.metric] ?? 0);
 }
 
-/** 状態 st = {offset, adjust, level} */
-export function progress(goal, counters, st = {}) {
+/** 状態 st = {offset, adjust, level}。raw を渡すと、集計値の代わりにそれを使う（配信をまたぐ目標） */
+export function progress(goal, counters, st = {}, raw = metricValue(goal, counters)) {
   const level = st.level ?? 0;
-  const raw = metricValue(goal, counters);
   const current = Math.max(0, raw - (st.offset ?? 0) + (st.adjust ?? 0));
   const target = goal.mode === 'step' ? goal.target + goal.step * level : goal.target;
   return { current, target, level, reached: current >= target, pct: Math.min(100, Math.round((current / target) * 1000) / 10) };
 }
 
 /** step型の目標が到達したら次の段階へ進める。到達した段階の一覧を返す。 */
-export function advance(goal, counters, st) {
+export function advance(goal, counters, st, raw) {
   const hits = [];
   if (goal.mode === 'once') {
-    const p = progress(goal, counters, st);
+    const p = progress(goal, counters, st, raw);
     if (p.reached && !st.done) { st.done = true; hits.push(p.target); }
     if (!p.reached) st.done = false;
     return hits;
   }
   for (let i = 0; i < 20; i++) {
-    const p = progress(goal, counters, st);
+    const p = progress(goal, counters, st, raw);
     if (!p.reached) break;
     hits.push(p.target);
     st.level = (st.level ?? 0) + 1;
@@ -74,4 +75,12 @@ export function advance(goal, counters, st) {
 
 export function renderTemplate(template, vars) {
   return String(template ?? '').replace(/\{(\w+)\}/g, (m, k) => (vars[k] ?? vars[k] === 0 ? String(vars[k]) : m));
+}
+
+/** 1回の配信の記録（sessionの集計 totals、初見の人数 newcomers、ギフトの内訳 gifts）から、目標の数値を出す */
+export function sessionMetric(goal, { totals = {}, newcomers = 0, gifts = [], peakViewers = 0 } = {}) {
+  if (goal.metric === 'gift') return gifts.filter(g => !g.excluded && giftMatches(goal.gift, g.giftName, g.giftId, g.giftLabel)).reduce((a, g) => a + (g.count ?? 0), 0);
+  if (goal.metric === 'newcomers') return newcomers;
+  if (goal.metric === 'viewers') return peakViewers;
+  return Number(totals[goal.metric] ?? 0);
 }

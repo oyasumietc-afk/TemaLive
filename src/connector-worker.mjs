@@ -2,7 +2,7 @@
 // GlassPlay の probe/connector-worker.mjs を元にしている。
 import { parentPort, workerData } from 'node:worker_threads';
 
-const EVENTS = { CHAT: 'chat', MEMBER: 'member', FOLLOW: 'follow', GIFT: 'gift', LIKE: 'like', SHARE: 'share', ROOM_USER: 'roomUser' };
+const EVENTS = { CHAT: 'chat', MEMBER: 'member', FOLLOW: 'follow', GIFT: 'gift', LIKE: 'like', SHARE: 'share', ROOM_USER: 'roomUser', EMOTE: 'emote' };
 const SIGN_ERRORS = new Set(['SignatureMissingTokensError', 'SignatureRateLimitError', 'PremiumFeatureError', 'SignAPIError']);
 
 // BigInt などは postMessage できるが、念のため JSON 化できる形にする

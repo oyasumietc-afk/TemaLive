@@ -14,6 +14,7 @@ import { MEDIA_EXT, safeMediaName, exportBundle, importBundle } from './portable
 import { readFileSync } from 'node:fs';
 import { createUpdateChecker } from './update.mjs';
 import { createGiftIconCache } from './gifticons.mjs';
+import { GiftClips, PENDING_NAME } from './clips.mjs';
 
 const PKG = (() => { try { return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')); } catch { return {}; } })();
 const APP_VERSION = PKG.version ?? '';
@@ -38,18 +39,20 @@ const ts = ms => (ms ? new Date(ms).toLocaleString('ja-JP') : '');
 
 const TEST_USERS = [['1001', 'さくら', 'sakura_test'], ['1002', 'ゆうと', 'yuto_test'], ['1003', 'みなみ', 'minami_test'], ['1004', 'Ken', 'ken_test'], ['1005', 'あおい', 'aoi_test']];
 
-export async function createServer({ dir, port = 21213, host = '127.0.0.1', updateCheck = true, appVersion = APP_VERSION, onUpdate = () => {}, resizeImage = null } = {}) {
+export async function createServer({ dir, port = 21213, host = '127.0.0.1', updateCheck = true, appVersion = APP_VERSION, onUpdate = () => {}, resizeImage = null, connectionFactory } = {}) {
   const store = new Store(dir);
   const mediaDir = join(dir, 'media');
   const icons = createGiftIconCache({ dir: join(dir, 'gift-icons'), resize: resizeImage });
   await mkdir(mediaDir, { recursive: true });
   const obs = new ObsClient();
-  const engine = new Engine({ store, obs });
+  const engine = new Engine({ store, obs, ...(connectionFactory ? { connectionFactory } : {}) });   // connectionFactory は試験用
   const clients = new Set();
+  const clips = new GiftClips({ engine, dir: join(dir, 'recordings') });   // 高額ギフトの自動録画（録るのはアプリ版の録画の仕組み）
+  let decoRank = false;   // 季節の演出に飾りランキングを出しているか
 
   engine.overlayClientCount = () => [...clients].filter(c => c.role === 'alerts').length;
   const send = (c, msg) => { try { c.res.write(`data: ${JSON.stringify(msg)}\n\n`); } catch {} };
-  engine.on('broadcast', msg => { for (const c of clients) if (c.role === 'dashboard' || ['goals', 'goalReached', 'alert', 'event', 'counters', 'ranking', 'jarReload'].includes(msg.kind)) send(c, msg); });
+  engine.on('broadcast', msg => { for (const c of clients) if (c.role === 'dashboard' || ['goals', 'goalReached', 'alert', 'event', 'counters', 'ranking', 'jarReload', 'decoRank'].includes(msg.kind)) send(c, msg); });
   obs.on('status', s => engine.broadcast({ kind: 'obs', obs: s }));
   // 新しい版のお知らせ（配布先が決まっているときだけ、起動して少ししてから・6時間ごとに確かめる）
   const updates = createUpdateChecker({ version: appVersion, repo: PKG.temalive?.updateRepo, onChange: u => { engine.broadcast({ kind: 'update', update: u }); onUpdate(u); } });
@@ -124,7 +127,7 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
     if (p === '/api/update/check' && m === 'POST') return json(res, await updates.check());
     if (p === '/api/state' && m === 'GET') return json(res, {
       status: engine.publicStatus(), settings: engine.publicSettings(), counters: engine.counters, recent: engine.recent,
-      goals: engine.goalViews(), triggers: engine.triggers, obs: obs.status(), logs: engine.logs, meta, port, dataDir: dir, ranking: engine.rankingView(), version: APP_VERSION,
+      goals: engine.goalViews(), triggers: engine.triggers, obs: obs.status(), logs: engine.logs, meta, port, dataDir: dir, ranking: engine.rankingView(), decoRank, clips: clips.view(), version: APP_VERSION,
     });
     if (p === '/api/connect' && m === 'POST') { const b = await body(req); engine.connect(b.user); return json(res, { ok: true }); }
     if (p === '/api/disconnect' && m === 'POST') { engine.disconnect(); return json(res, { ok: true }); }
@@ -139,6 +142,13 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
     if (p === '/api/triggers' && m === 'PUT') return json(res, engine.setTriggers((await body(req)).triggers));
     if (seg[0] === 'triggers' && seg[2] === 'test' && m === 'POST') { if (!engine.testTrigger(seg[1])) throw new HttpError(404, 'トリガーがありません（先に保存してください）'); return json(res, { ok: true }); }
     if (p === '/api/queue/clear' && m === 'POST') { engine.runner.clear(); return json(res, { ok: true }); }
+    // 季節の演出に「飾りランキング」を出す・消す（アプリを閉じるまで覚えておく）
+    if (p === '/api/clips' && m === 'GET') return json(res, clips.view());
+    if (p === '/api/clips/prefs' && m === 'POST') return json(res, clips.setPrefs(await body(req)));
+    if (p === '/api/clips/review' && m === 'POST') return json(res, clips.setReview((await body(req)).open !== false));
+    if (p === '/api/clips/keep' && m === 'POST') { const r = await clips.keep(String((await body(req)).id ?? '')); return json(res, { ok: true, name: r.name, clips: clips.view() }); }
+    if (p === '/api/clips/discard' && m === 'POST') { await clips.discard(String((await body(req)).id ?? '')); return json(res, { ok: true, clips: clips.view() }); }
+    if (p === '/api/deco/rank' && m === 'POST') { const b = await body(req); decoRank = b.show == null ? !decoRank : !!b.show; engine.broadcast({ kind: 'decoRank', show: decoRank }); return json(res, { show: decoRank }); }
     if (p === '/api/overlay/ended' && m === 'POST') { const b = await body(req); engine.runner.mediaEnded(String(b.playId ?? '')); return json(res, { ok: true }); }
 
     // OBS
@@ -180,7 +190,12 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
     if (p === '/api/accounts' && m === 'GET') return json(res, { accounts: store.accounts() });
     if (p === '/api/listeners' && m === 'GET') {
       const q = url.searchParams;
-      return json(res, { listeners: store.listListeners({ account: q.get('account') ?? '', q: q.get('q') ?? '', sort: q.get('sort') ?? 'coins', limit: Math.min(1000, Number(q.get('limit')) || 200), offset: Number(q.get('offset')) || 0 }) });
+      const rows = store.listListeners({ account: q.get('account') ?? '', q: q.get('q') ?? '', sort: q.get('sort') ?? 'coins', limit: Math.min(1000, Number(q.get('limit')) || 200), offset: Number(q.get('offset')) || 0 });
+      // よく使うスタンプ（上位3つ）を付ける
+      const byAccount = {};
+      for (const r of rows) (byAccount[r.account] ??= []).push(r.user_id);
+      for (const [acc, ids] of Object.entries(byAccount)) { const top = store.topEmotes(acc, ids); for (const r of rows) if (r.account === acc) r.topEmotes = top[r.user_id] ?? []; }
+      return json(res, { listeners: rows });
     }
     if (p === '/api/listeners/csv' && m === 'GET') {
       const rows = store.listListeners({ account: url.searchParams.get('account') ?? '', limit: 1e7 });
@@ -250,10 +265,15 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
         const c = { res, role: ['alerts', 'goal', 'feed', 'ranking', 'jar', 'deco'].includes(url.searchParams.get('role')) ? url.searchParams.get('role') : 'dashboard' };
         clients.add(c);
-        send(c, { kind: 'hello', status: engine.publicStatus(), goals: engine.goalViews(), counters: engine.counters, obs: obs.status(), ranking: engine.rankingView() });
+        send(c, { kind: 'hello', status: engine.publicStatus(), goals: engine.goalViews(), counters: engine.counters, obs: obs.status(), ranking: engine.rankingView(), decoRank });
         const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 20000);
         req.on('close', () => { clearInterval(ping); clients.delete(c); });
         return;
+      }
+      if (p.startsWith('/clips/')) {   // 確認待ちの録画（見て決めるため）
+        const name = decodeURIComponent(p.slice(7));
+        if (!PENDING_NAME.test(name)) throw new HttpError(404, 'ファイルがありません');
+        return await serveFile(req, res, join(clips.pendingDir, name));
       }
       if (p.startsWith('/media/')) {
         const name = safeMediaName(decodeURIComponent(p.slice(7)));
@@ -288,9 +308,9 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
 
   await new Promise((ok, fail) => { server.once('error', fail); server.listen(port, host, ok); });
   return {
-    url: `http://127.0.0.1:${port}/`, port, store, engine, obs, updates,
+    url: `http://127.0.0.1:${port}/`, port, store, engine, obs, updates, clips,
     async close() {
-      updates.stop(); engine.close(); obs.disconnect();
+      updates.stop(); clips.close(); engine.close(); obs.disconnect();
       for (const c of clients) { try { c.res.end(); } catch {} }
       await new Promise(r => server.close(r));
       store.close();

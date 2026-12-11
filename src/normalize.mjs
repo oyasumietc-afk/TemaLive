@@ -23,7 +23,27 @@ function avatarOf(u = {}) {
 
 const SCENE_NAMES = { 8: 'USER_GRADE', 10: 'FANS' };
 
-export const EVENT_TYPES = ['gift', 'like', 'follow', 'share', 'chat', 'member', 'roomUser'];
+export const EVENT_TYPES = ['gift', 'like', 'follow', 'share', 'chat', 'member', 'roomUser', 'emote'];
+
+// スタンプの種類（TikTokの emoteScene）。0=スーパーファン（サブスク）、1=ゲーム、2=ファンクラブ
+const EMOTE_SCENES = { 0: 'super', SUBSCRIPTION: 'super', 1: 'game', GAME: 'game', 2: 'fanclub', FANS_CLUB: 'fanclub' };
+function emotesOf(list) {
+  return (Array.isArray(list) ? list : []).slice(0, 20).map(m => {
+    const img = m?.image;
+    const url = (Array.isArray(img?.urlList) && img.urlList[0]) || (Array.isArray(img?.url) && img.url[0]) || null;
+    const emoteId = id(m?.emoteId);
+    if (!emoteId) return null;
+    return { id: emoteId, scene: EMOTE_SCENES[m.emoteScene] ?? 'other', image: typeof url === 'string' && /^https:\/\//.test(url) ? url.slice(0, 1000) : null };
+  }).filter(Boolean);
+}
+
+/** アイコン画像のURLから、画像そのものを表す部分（署名や大きさの指定を除いたファイル名）を取り出す。変わったかどうかの比較に使う */
+export function avatarKey(url) {
+  try {
+    const last = new URL(url).pathname.split('/').pop() || '';
+    return last.split('~')[0].replace(/\.(webp|jpe?g|png|gif|heic|avif|image)$/i, '').slice(0, 160) || null;
+  } catch { return null; }
+}
 
 /**
  * @returns {null | {type,at,msgId,userId,handle,nickname,avatar, ...}}
@@ -51,6 +71,8 @@ export function normalize(type, p = {}, now = Date.now()) {
     type, at: now,
     msgId: firstId(p.common?.msgId, p.msgId, p.event?.msgId) || null,
     userId, handle, nickname, avatar: avatarOf(u),
+    nickBlank: isBlankName(rawNick),
+    bio: text(u.bioDescription ?? '', 300).trim(),   // プロフィールの文（届かないことも多い）
   };
   // 名前の横に出るバッジ：8=ギフターレベル、10=メンバー（ファンクラブ）レベル。フォローしているか（0=していない 1=フォロー 2=相互）
   const lv = scene => { const x = (Array.isArray(u.badgeList) ? u.badgeList : []).find(b => b && (b.sceneType === scene || b.sceneType === SCENE_NAMES[scene]));
@@ -94,7 +116,8 @@ export function normalize(type, p = {}, now = Date.now()) {
     e.count = num(p.count ?? p.likeCount, 1e6) ?? 1;
     e.roomTotal = num(p.total ?? p.totalLikeCount, 1e12);
   }
-  if (type === 'chat') e.comment = text(p.content ?? p.comment, 300);
+  if (type === 'chat') { e.comment = text(p.content ?? p.comment, 300); e.emotes = emotesOf((p.emotes ?? []).map(x => x?.emote)); }
+  if (type === 'emote') { e.emotes = emotesOf(p.emoteList ?? p.emotes); if (!e.emotes.length) return null; }
   if (type === 'roomUser') e.viewers = num(p.total ?? p.viewerCount, 1e9);
   if (type === 'roomUser') { e.userId = ''; e.nickname = ''; e.handle = ''; }
   if (type !== 'roomUser' && !e.userId) return null;

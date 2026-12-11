@@ -3,6 +3,7 @@
 // TemaLive の別ウィンドウで開き、そのウィンドウの映像と音を録る。
 //   ・今から○分：ボタンを押してから録る
 //   ・さかのぼり：準備をオンにしている間、直近の数分をメモリにため続け、ボタンで○分前からを保存する
+//   ・高額ギフトの自動録画：視聴画面を開いている間、直近をため続け、高額ギフトの前後を切り出す（いつ・どれだけは src/clips.mjs が決める）
 // 録画そのもの（映像の取り込み・圧縮・MP4化）は見えない録画用ウィンドウ（public/recorder.html）が行い、
 // ここはウィンドウの管理と、ファイルの保存、ダッシュボードへの状態の通知を受け持つ。
 const { BrowserWindow, session, ipcMain, shell } = require('electron');
@@ -32,11 +33,12 @@ const PLAYER_RECT = `(() => {
 })()`;
 
 const LENGTHS = [30, 60, 120, 180, 300];
+const MAX_PRE = 60;   // 自動録画でギフトの前にさかのぼる最長の秒数（src/clips.mjs の CLIP_TIERS と合わせる）
 const stamp = d => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}`;
 
 class ViewerRecorder {
-  constructor({ engine, dataDir, publicUrl }) {
-    this.engine = engine;
+  constructor({ engine, clips = null, dataDir, publicUrl }) {
+    this.engine = engine; this.clips = clips;
     this.dir = path.join(dataDir, 'recordings');
     this.url = publicUrl;
     this.viewer = null; this.rec = null; this.recReady = null;
@@ -68,15 +70,17 @@ class ViewerRecorder {
       const was = this.st.capturing;
       this.#set(patch ?? {});
       if (typeof patch?.capturing === 'boolean' && patch.capturing !== was) this.#audio(patch.capturing);
+      if (typeof patch?.capturing === 'boolean') this.clips?.setRecorder({ ready: patch.capturing && !!this.clips?.prefs.auto });
     });
     ipcMain.handle('rec:rect', async e => {
       if (!fromRec(e)) return null;
       if (!this.viewer || this.viewer.isDestroyed()) return null;
       try { return await this.viewer.webContents.executeJavaScript(PLAYER_RECT, true); } catch { return null; }
     });
-    ipcMain.handle('rec:save', async (e, { kind, seconds, data }) => {
+    ipcMain.handle('rec:save', async (e, { kind, seconds, data, id }) => {
       if (!fromRec(e)) return null;
       const buf = Buffer.from(data);
+      if (kind === 'clip') return this.clips ? this.clips.saved(String(id), buf, seconds) : null;
       if (!buf.length) throw new Error('録画が空でした');
       await fs.promises.mkdir(this.dir, { recursive: true });
       const name = `ギフト演出_${stamp(new Date())}_${kind === 'back' ? 'さかのぼり' : '録画'}${Math.round(seconds)}秒.mp4`;
@@ -87,6 +91,25 @@ class ViewerRecorder {
       this.#emit();
       return file;
     });
+
+    // 高額ギフトの自動録画
+    if (clips) {
+      clips.setRecorder({ available: true, ready: false });
+      clips.on('capture', c => { this.#toRec({ cmd: 'clip', ...c }); });
+      clips.on('prefs', () => this.#syncAuto());
+      clips.on('kept', f => { this.st.files = [f, ...this.st.files].slice(0, 10); this.#emit(); });
+    }
+  }
+  // 自動録画がオンで視聴画面が開いていれば、直近の映像をため続ける
+  #syncAuto() {
+    const on = !!this.clips?.prefs.auto && !!this.viewer && !this.viewer.isDestroyed();
+    if (!on && !this.rec) { this.clips?.setRecorder({ ready: false }); return; }
+    this.#toRec({ cmd: 'auto', on, pre: MAX_PRE });
+    if (!on) this.clips?.setRecorder({ ready: false });
+  }
+  async #toRec(msg) {
+    if (!this.viewer || this.viewer.isDestroyed()) return;
+    try { const rec = await this.#recorder(); rec.webContents.send('rec:cmd', msg); } catch {}
   }
 
   view() {
@@ -121,6 +144,7 @@ class ViewerRecorder {
         if (!this.viewer || this.viewer.isDestroyed()) throw new Error('先に「視聴画面を開く」を押してください');
         const rec = await this.#recorder();
         rec.webContents.send('rec:cmd', { cmd, on: !!arg, seconds: this.prefs.length });
+        if (cmd === 'arm' && this.clips?.prefs.auto) rec.webContents.send('rec:cmd', { cmd: 'auto', on: true, pre: MAX_PRE });
         return this.view();
       }
       case 'folder': await fs.promises.mkdir(this.dir, { recursive: true }); return shell.openPath(this.dir);
@@ -151,9 +175,11 @@ class ViewerRecorder {
         setTimeout(() => { if (!rec.isDestroyed()) rec.destroy(); }, 1500);
       }
       this.#set({ viewer: false, armed: false, capturing: false, buffered: 0, recording: null });
+      this.clips?.setRecorder({ ready: false });
     });
     this.viewer.loadURL(this.#liveUrl(account)).catch(() => {});
     this.#set({ viewer: true, account, error: '' });
+    this.#syncAuto();
     return this.view();
   }
   #liveUrl(account) { return `https://www.tiktok.com/@${encodeURIComponent(account)}/live?lang=ja-JP`; }

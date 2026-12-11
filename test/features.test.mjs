@@ -601,3 +601,100 @@ test('ギフト画像の小さな写し：TikTok の画像だけを取りに行�
     await assert.rejects(bad.get(url), /ICON_BAD/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('配信をまたぐ目標：切断して次の配信になっても数え続け、リセットで0から。配信ごとの目標は毎回0から', () => {
+  const t = setup();
+  try {
+    t.engine.connect('streamer'); t.conn().emit('connected', {});
+    t.engine.setGoals([
+      { id: 'tot', title: '累計いいね', metric: 'likes', target: 500, mode: 'once', scope: 'total' },
+      { id: 'one', title: '今日のいいね', metric: 'likes', target: 500, mode: 'once' },
+      { id: 'stp', title: '累計いいね段階', metric: 'likes', target: 100, mode: 'step', step: 100, scope: 'total' },
+    ]);
+    const view = id => t.engine.goalViews().find(g => g.id === id).progress;
+    t.engine.ingest('like', { common: common(), user: user('1'), count: 120 });
+    assert.equal(view('tot').current, 120); assert.equal(view('one').current, 120); assert.equal(view('stp').level, 1);
+    t.engine.disconnect();
+    assert.equal(view('tot').current, 120, '切断しても、これまでの分は残る');
+    // 次の配信
+    t.engine.connect('streamer'); t.conn().emit('connected', {});
+    t.engine.ingest('like', { common: common(), user: user('2'), count: 200 });
+    assert.equal(view('tot').current, 320); assert.equal(view('one').current, 200, '配信ごとの目標は新しい配信で0から');
+    assert.equal(view('stp').level, 3, '段階の目標も配信をまたいで進む');
+    // アプリを開き直しても同じ（保存した状態と記録から数え直す）
+    const again = new Engine({ store: t.store, obs: {}, connectionFactory: () => new FakeConn() });
+    again.connect('streamer');
+    assert.equal(again.goalViews().find(g => g.id === 'tot').progress.current, 320);
+    again.close();
+    // リセット：いまから数え直す。同じ配信のそれまでの分も入らない
+    t.engine.adjustGoal('tot', { reset: true });
+    assert.equal(view('tot').current, 0);
+    t.engine.ingest('like', { common: common(), user: user('3'), count: 30 });
+    assert.equal(view('tot').current, 30);
+    t.engine.disconnect();
+    t.engine.connect('streamer'); t.conn().emit('connected', {});
+    t.engine.ingest('like', { common: common(), user: user('4'), count: 470 });
+    const p = view('tot'); assert.equal(p.current, 500); assert.equal(p.reached, true);
+    // 配信ごとに戻すと、またいだ記録は消える
+    t.engine.setGoals(t.engine.goals.map(g => g.id === 'tot' ? { ...g, scope: 'session' } : g));
+    assert.equal(t.store.get('goalTotal:streamer:tot'), null);
+    assert.equal(view('tot').current, 470);
+  } finally { t.done(); }
+});
+
+test('瓶・季節の演出の中身に、送った人（ID・名前・ハンドル）が入る', () => {
+  const t = setup();
+  try {
+    t.engine.connect('streamer'); t.conn().emit('connected', {});
+    t.engine.ingest('gift', { common: common(), user: user('9', 'みかん'), giftId: '5655', repeatCount: 2, repeatEnd: 1, gift: { id: '5655', name: 'Rose', diamondCount: 1, type: 0 } });
+    const items = t.engine.jarState().items;
+    assert.equal(items.length, 1);
+    assert.equal(items[0].userId, '9'); assert.equal(items[0].nickname, 'みかん'); assert.equal(items[0].handle, 'h9'); assert.equal(items[0].count, 2);
+  } finally { t.done(); }
+});
+
+test('リスナーのID・名前・アイコン・プロフィールが変わったら知らせ、記録する。届かなかった項目は変更とみなさない', () => {
+  const t = setup();
+  try {
+    t.engine.connect('streamer'); t.conn().emit('connected', {});
+    const av = k => ({ urlList: [`https://p16-sign-sg.tiktokcdn.com/tos-alisg-avt-0068/${k}~tplv-tiktokx-cropcenter:100:100.webp?x-expires=${Math.random()}&x-signature=abc`] });
+    const u = (over = {}) => ({ id: '42', nickname: 'もも', displayId: 'momo', avatarThumb: av('aaa111'), bioDescription: 'よろしく', ...over });
+    const first = t.engine.ingest('member', { common: common(), user: u() });
+    assert.equal(first.changes, undefined, '初めての人は変更なし');
+    // 署名だけ違う同じアイコン・プロフィールが届かない → 変更なし
+    const same = t.engine.ingest('chat', { common: common(), user: u({ bioDescription: '' }), content: 'やあ' });
+    assert.equal(same.changes, undefined);
+    // 名前とアイコンを変えた
+    const ch = t.engine.ingest('chat', { common: common(), user: u({ nickname: 'ももか', avatarThumb: av('bbb222') }), content: 'こんにちは' });
+    assert.deepEqual(ch.changes.map(c => [c.field, c.old, c.new].slice(0, c.field === 'avatar' ? 1 : 3)), [['nickname', 'もも', 'ももか'], ['avatar']]);
+    // IDとプロフィール
+    const ch2 = t.engine.ingest('like', { common: common(), user: u({ nickname: 'ももか', avatarThumb: av('bbb222'), displayId: 'momoka', bioDescription: '歌ってます' }), count: 1 });
+    assert.deepEqual(ch2.changes.map(c => [c.field, c.old, c.new]), [['handle', 'momo', 'momoka'], ['bio', 'よろしく', '歌ってます']]);
+    const d = t.store.listenerDetail('streamer', '42');
+    assert.equal(d.changes.length, 4); assert.equal(d.profile.handle, 'momoka'); assert.equal(d.profile.bio, '歌ってます');
+    // 名前が見えない文字だけになった → 変更とみなさない
+    assert.equal(t.engine.ingest('like', { common: common(), user: u({ nickname: 'ㅤ', avatarThumb: av('bbb222'), displayId: 'momoka', bioDescription: '' }), count: 1 }).changes, undefined);
+  } finally { t.done(); }
+});
+
+test('スタンプ：スーパーファン・ファンクラブを見分けて記録し、名簿によく使うものが出る。同じ通知は1回だけ', () => {
+  const t = setup();
+  try {
+    t.engine.connect('streamer'); t.conn().emit('connected', {});
+    const em = (id, scene) => ({ emoteId: id, emoteScene: scene, image: { urlList: [`https://p16-webcast.tiktokcdn.com/img/emote/${id}.png`] } });
+    const usr = { id: '7', nickname: 'りん', displayId: 'rin' };
+    const dup = common();
+    const v = t.engine.ingest('emote', { common: dup, user: usr, emoteList: [em('e1', 'SUBSCRIPTION')] });
+    assert.equal(v.type, 'emote'); assert.equal(v.emotes[0].scene, 'super');
+    assert.equal(t.engine.ingest('emote', { common: dup, user: usr, emoteList: [em('e1', 'SUBSCRIPTION')] }), null, '同じ通知は記録しない');
+    t.engine.ingest('emote', { common: common(), user: usr, emoteList: [em('e1', 0)] });
+    t.engine.ingest('emote', { common: common(), user: usr, emoteList: [em('f1', 'FANS_CLUB')] });
+    t.engine.ingest('chat', { common: common(), user: usr, content: 'すき', emotes: [{ index: 0, emote: em('f1', 2) }, { index: 1, emote: em('f1', 2) }] });
+    assert.equal(t.engine.counters.comments, 1, 'スタンプはコメントの数に入れない（コメントの中のものはコメント1件）');
+    const top = t.store.topEmotes('streamer', ['7'])['7'];
+    assert.deepEqual(top.map(x => [x.id, x.scene, x.n]), [['f1', 'fanclub', 3], ['e1', 'super', 2]]);
+    const row = t.store.listListeners({ account: 'streamer', sort: 'emotes' })[0];
+    assert.equal(row.user_id, '7'); assert.equal(row.emotes, 5);
+    assert.equal(t.store.listenerDetail('streamer', '7').emotes.length, 2);
+  } finally { t.done(); }
+});

@@ -48,7 +48,7 @@ else {
       return;
     }
     collector = new GiftNameCollector(local.engine);
-    recorder = new ViewerRecorder({ engine: local.engine, dataDir: local.store.dir, publicUrl: local.url });
+    recorder = new ViewerRecorder({ engine: local.engine, clips: local.clips, dataDir: local.store.dir, publicUrl: local.url });
     const origin = new URL(local.url).origin;
     const sameOrigin = url => { try { return new URL(url).origin === origin; } catch { return false; } };
 

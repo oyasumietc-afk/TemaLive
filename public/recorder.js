@@ -1,6 +1,7 @@
 // 見えない録画用ウィンドウ。視聴画面の映像と音を取り込み、H.264/AAC に圧縮してメモリにため、MP4にして保存する。
 // ・今から○秒：押した時点から圧縮したものを○秒分まとめる
 // ・さかのぼり：準備中は直近（○秒＋余裕）をため続け、押した時点から○秒前までをまとめる
+// ・自動録画：オンの間は直近（最長のさかのぼり＋余裕）をため続け、高額ギフトの前後を切り出す
 import { Muxer, ArrayBufferTarget } from '/vendor/mp4-muxer.mjs';
 
 const host = window.recHost;
@@ -13,6 +14,8 @@ let V = [], A = []; // { data, type, ts, dur }
 let forceKey = true, lastKeyTs = -1e12, lastFrameTs = -1e12, lastVTs = 0;
 let rect = null, rectTimer = null, stateTimer = null;
 let rec = null; // 今から録る：{ pressTs, startTs, seconds, timer, began }
+let auto = false, autoPre = 60;
+const clips = new Map(); // 自動録画で切り出す予定：id → { from, to, timer }
 // 映像と音は別々の時計で時刻が付いてくるので、どちらもこのページの時計（performance.now、マイクロ秒）にそろえる
 let vOff = null, aOff = null;
 let level = -1, levelAt = 0; // 音の大きさ（直近の最大）。-1 は音の取り込みなし
@@ -37,8 +40,13 @@ async function start() {
   await state({ capturing: true, error: '' });
 }
 
+// 何も使っていなければ取り込みを止める
+const idle = () => !armed && !rec && !auto && !clips.size;
+
 function stop(reason = '') {
   if (!running) return;
+  for (const [id, k] of clips) { clearTimeout(k.timer); try { saveClipNow(id, k); } catch (e) { log('clip', e.message); } }
+  clips.clear();
   running = false;
   clearInterval(rectTimer); clearInterval(stateTimer);
   if (rec) { clearTimeout(rec.timer); rec = null; }
@@ -166,7 +174,12 @@ async function audioLoop(track) {
 
 // ため過ぎないように、古い分を捨てる（キーフレームの切れ目で）
 function trim() {
-  const keepFrom = rec ? Math.min(rec.pressTs - 3e6, lastVTs - (length + EXTRA_S) * 1e6) : armed ? lastVTs - (length + EXTRA_S) * 1e6 : lastVTs - 3e6;
+  const c = [lastVTs - 3e6];
+  if (armed || rec) c.push(lastVTs - (length + EXTRA_S) * 1e6);
+  if (rec) c.push(rec.pressTs - 3e6);
+  if (auto) c.push(lastVTs - (autoPre + EXTRA_S) * 1e6);
+  for (const k of clips.values()) c.push(k.from - 3e6);
+  const keepFrom = Math.min(...c);
   let cut = 0;
   for (let i = 1; i < V.length; i++) { if (V[i].ts > keepFrom) break; if (V[i].type === 'key') cut = i; }
   if (cut > 0) {
@@ -184,6 +197,7 @@ function report() {
     armed, capturing: running,
     audio: !running ? 'none' : level < 0 ? 'none' : level < 0.003 ? 'silent' : 'ok',
     buffered: armed ? Math.min(length, Math.round(buffered())) : 0,
+    clips: clips.size,
     recording: rec ? { seconds: rec.seconds, elapsed: Math.max(0, Math.round((lastVTs - (rec.startTs ?? lastVTs)) / 1e6)) } : null,
   });
 }
@@ -200,12 +214,13 @@ function mux(fromTs, toTs) {
     fastStart: 'in-memory', firstTimestampBehavior: 'offset',
   });
   vs.forEach((c, i) => {
-    const next = vs[i + 1]; const dur = next ? next.ts - c.ts : (c.dur || 1e6 / FPS);
+    // 画面が動かない間は新しい絵が来ないので、最後の絵を終わりの時刻まで出し続ける（音の長さとそろえる）
+    const next = vs[i + 1]; const dur = next ? next.ts - c.ts : Math.max(c.dur || 1e6 / FPS, toTs - c.ts);
     muxer.addVideoChunkRaw(c.data, c.type, c.ts - fromTs, dur, i === 0 ? vMeta : undefined);
   });
   as.forEach((c, i) => muxer.addAudioChunkRaw(c.data, c.type, c.ts - fromTs, c.dur || 21333, i === 0 ? aMeta : undefined));
   muxer.finalize();
-  return { buffer: muxer.target.buffer, seconds: (vs.at(-1).ts - fromTs) / 1e6 };
+  return { buffer: muxer.target.buffer, seconds: (Math.max(vs.at(-1).ts, toTs) - fromTs) / 1e6 };
 }
 
 async function flush() { try { await venc?.flush(); } catch {} try { await aenc?.flush(); } catch {} }
@@ -230,18 +245,43 @@ async function finishRecord() {
     const { buffer, seconds } = mux(r.startTs, lastVTs);
     await host.save('record', seconds, buffer);
   } finally {
-    if (!armed) stop(); else report();
+    if (idle()) stop(); else report();
   }
 }
 
-async function onCommand({ cmd, on, seconds }) {
+// 自動録画：id の範囲（ギフトの前 pre 秒〜後 post 秒）を決める。同じ id がまた来たら範囲を広げる
+function clip(id, pre, post) {
+  const t = lastFrameTs > 0 ? lastFrameTs : nowUs();
+  const k = clips.get(id) ?? { from: Infinity, to: -Infinity };
+  k.from = Math.min(k.from, t - pre * 1e6); k.to = Math.max(k.to, t + post * 1e6);
+  clearTimeout(k.timer);
+  k.timer = setTimeout(() => finishClip(id).catch(e => log('clip', e.message)), Math.max(0, (k.to - nowUs()) / 1000) + 1500);
+  clips.set(id, k);
+}
+async function finishClip(id) {
+  const k = clips.get(id); if (!k) return;
+  await flush();
+  clips.delete(id);
+  try { await saveClipNow(id, k); } finally { if (idle()) stop(); else report(); }
+}
+// たまっている分のうち [from, to] をMP4にして渡す（from より前で一番近いキーフレームから）
+function saveClipNow(id, k) {
+  let from = null;
+  for (const c of V) { if (c.type !== 'key') continue; if (from == null || c.ts <= k.from) from = c.ts; if (c.ts > k.from) break; }
+  if (from == null) throw new Error('録画がたまっていません');
+  const { buffer, seconds } = mux(from, Math.min(k.to, Math.max(lastVTs, nowUs())));
+  return host.save('clip', seconds, buffer, id);
+}
+
+async function onCommand(msg) {
+  const { cmd, on, seconds, pre } = msg;
   try {
     if (seconds) length = seconds;
     if (cmd === 'shutdown') return stop();
     if (cmd === 'arm') {
       armed = on;
       if (armed) { await start(); armed = true; }
-      else if (!rec) stop();
+      else if (idle()) stop();
       return report();
     }
     if (cmd === 'record') {
@@ -253,6 +293,16 @@ async function onCommand({ cmd, on, seconds }) {
       return report();
     }
     if (cmd === 'stop') return await finishRecord();
+    if (cmd === 'auto') {
+      auto = !!on; if (pre) autoPre = pre;
+      if (auto) await start(); else if (idle()) stop();
+      return report();
+    }
+    if (cmd === 'clip') {
+      if (!running) throw new Error('視聴画面を取り込んでいないので自動録画できませんでした');
+      clip(msg.id, msg.pre, msg.post);
+      return report();
+    }
     if (cmd === 'saveBack') {
       if (!armed || !running) throw new Error('先に「さかのぼり録画の準備」をオンにしてください');
       await state({ saving: true });
