@@ -574,3 +574,30 @@ test('自動更新：その版のインストーラーだけを選び、大き�
     await assert.rejects(downloadInstaller({ ...u.installer, name: '..\\evil.exe' }, dir, { fetchImpl: async () => body(data) }), /INSTALLER_INFO/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('ギフト画像の小さな写し：TikTok の画像だけを取りに行き、縮めて置いておき、2回目からは取りに行かない', async () => {
+  const { createGiftIconCache, allowedIconUrl } = await import('../src/gifticons.mjs');
+  assert.equal(allowedIconUrl('https://p16-webcast.tiktokcdn.com/img/a.png'), true);
+  assert.equal(allowedIconUrl('http://p16-webcast.tiktokcdn.com/img/a.png'), false);
+  assert.equal(allowedIconUrl('https://evil.example/a.png'), false);
+  assert.equal(allowedIconUrl('https://tiktokcdn.com.evil.example/a.png'), false);
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(5000, 1)]);
+  const dir = mkdtempSync(join(tmpdir(), 'temalive-icons-'));
+  try {
+    let fetches = 0, sizes = [];
+    const fetchImpl = async () => { fetches++; return { ok: true, status: 200, arrayBuffer: async () => png }; };
+    const icons = createGiftIconCache({ dir, fetchImpl, resize: (buf, size) => { sizes.push(size); return Buffer.from('small-' + size); } });
+    const url = 'https://p16-webcast.tiktokcdn.com/img/a.png';
+    const [a, b] = await Promise.all([icons.get(url, 56), icons.get(url, 50)]);   // 同時に頼んでも取りに行くのは1回
+    assert.equal(a.body.toString(), 'small-56'); assert.equal(b.body.toString(), 'small-56'); assert.equal(fetches, 1);
+    assert.equal((await icons.get(url, 120)).body.toString(), 'small-128'); assert.equal(fetches, 2);
+    const again = createGiftIconCache({ dir, fetchImpl, resize: () => { throw new Error('should not resize'); } });
+    assert.equal((await again.get(url, 56)).body.toString(), 'small-56'); assert.equal(fetches, 2);   // 置いてある写しを使う
+    // 縮められないときは元の画像を置く
+    const plain = createGiftIconCache({ dir: join(dir, 'p'), fetchImpl });
+    const o = await plain.get(url, 56); assert.equal(o.type, 'image/png'); assert.equal(o.body.length, png.length);
+    await assert.rejects(plain.get('https://evil.example/a.png'), /ICON_URL/);
+    const bad = createGiftIconCache({ dir: join(dir, 'b'), fetchImpl: async () => ({ ok: true, status: 200, arrayBuffer: async () => Buffer.from('<html>') }) });
+    await assert.rejects(bad.get(url), /ICON_BAD/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

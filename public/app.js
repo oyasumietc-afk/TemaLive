@@ -108,7 +108,7 @@ function connectEvents() {
       case 'goals': S.goals = m.goals; if (S.tab === 'live') renderLiveGoals(); if (S.tab === 'goals' && !goalEditor) renderGoals(); break;
       case 'update': S.update = m.update; renderUpdate(); break;
       case 'updateProgress': renderUpdateProgress(m); break;
-      case 'obs': S.obs = m.obs; renderNav(); if (S.tab === 'settings') renderSettings(); break;
+      case 'obs': S.obs = m.obs; renderNav(); if (S.tab === 'settings') refreshObsCard(); break;
       case 'log': S.logs.unshift({ at: m.at, level: m.level, message: m.message }); S.logs.length = Math.min(S.logs.length, 100); if (S.tab === 'live') renderLogs(); break;
       case 'queue': S.queue = m.length; if (S.tab === 'live') renderLogs(); break;
       case 'goalReached': toast(`🎉 目標「${m.title}」${fmt(m.target)} 達成！`); break;
@@ -880,6 +880,14 @@ async function renderListener(account, user) {
 // =====================================================================
 // 設定
 // =====================================================================
+// OBSの接続状態だけを書き換える（設定の画面全体を作り直すと、入力中の値やギフト画像まで読み直しになるため）
+function refreshObsCard() {
+  const pill = $('#obsPill'); if (!pill) return;
+  pill.className = 'pill ' + (S.obs.state === 'connected' ? 'live' : S.obs.state); pill.textContent = OBS_NAME[S.obs.state] ?? '';
+  const err = $('#obsErr'); err.textContent = S.obs.error ?? ''; err.style.display = S.obs.error ? '' : 'none';
+  $('#obsDisconnect').style.display = S.obs.state === 'connected' || S.obs.state === 'connecting' ? '' : 'none';
+}
+
 function renderSettings() {
   const o = S.settings.obs ?? {};
   const url = el('input', { type: 'text', value: o.url ?? 'ws://127.0.0.1:4455', style: 'width:240px' });
@@ -889,15 +897,15 @@ function renderSettings() {
   const overlay = (label, path) => el('div', { class: 'row', style: 'margin:6px 0' }, el('span', { style: 'width:170px' }, label), el('span', { class: 'code' }, origin() + path), el('button', { class: 'btn small', onclick: () => copy(origin() + path) }, 'コピー'));
   const saveFlag = k => guard(async e => { S.settings = await api('/api/settings', { method: 'POST', body: { [k]: e.target.checked } }); toast('保存しました'); });
   main.replaceChildren(el('h1', {}, '設定'),
-    el('div', { class: 'card' }, el('div', { class: 'row' }, el('h2', { class: 'grow' }, 'OBSとの接続'), el('span', { class: 'pill ' + (S.obs.state === 'connected' ? 'live' : S.obs.state) }, OBS_NAME[S.obs.state] ?? '')),
-      S.obs.error ? el('div', { class: 'small', style: 'color:var(--err)' }, S.obs.error) : null,
+    el('div', { class: 'card' }, el('div', { class: 'row' }, el('h2', { class: 'grow' }, 'OBSとの接続'), el('span', { id: 'obsPill' })),
+      el('div', { id: 'obsErr', class: 'small', style: 'color:var(--err)' }),
       el('div', { class: 'help' }, el('ol', {},
         el('li', {}, 'OBS Studio（28以降）のメニュー「ツール」→「WebSocketサーバー設定」を開く'),
         el('li', {}, '「WebSocketサーバーを有効にする」にチェック'),
         el('li', {}, '「接続情報を表示」でサーバーポートとパスワードを確認し、下に入力して「接続」'))),
       el('div', { class: 'row', style: 'margin:8px 0' }, field('アドレス', url), field('パスワード', pass)),
       el('div', { class: 'row' }, el('label', { class: 'check' }, auto, 'アプリ起動時に自動で接続する'), el('span', { class: 'grow' }),
-        S.obs.state === 'connected' || S.obs.state === 'connecting' ? el('button', { class: 'btn', onclick: guard(() => api('/api/obs/disconnect', { method: 'POST' })) }, '切断') : null,
+        el('button', { id: 'obsDisconnect', class: 'btn', onclick: guard(() => api('/api/obs/disconnect', { method: 'POST' })) }, '切断'),
         el('button', { class: 'btn primary', onclick: guard(async () => { const r = await api('/api/obs/connect', { method: 'POST', body: { url: url.value, password: pass.value, autoConnect: auto.checked } }); S.settings = r.settings; toast('OBSに接続しています…'); }) }, '接続'))),
     el('div', { class: 'card' }, el('h2', {}, 'TikTok LIVEとの接続'),
       el('div', { class: 'row', style: 'margin:6px 0' }, el('label', { class: 'check' }, el('input', { type: 'checkbox', checked: !!S.settings.autoReconnect, onchange: saveFlag('autoReconnect') }), '接続が切れたら自動で再接続する（同じ配信の記録を続けます）')),
@@ -928,6 +936,7 @@ function renderSettings() {
       el('div', {}, 'ライセンス：GNU AGPL v3（ソースコード同梱）。')));
   const ver = $('#ver'); if (ver && S.version) ver.textContent = 'TemaLive バージョン ' + S.version;
   renderUpdate();
+  refreshObsCard();
 }
 
 function jarCard({ onUrl, onPreview } = {}) {
@@ -1044,6 +1053,9 @@ function fxTestSend() {
     el('div', { class: 'small muted', style: 'margin-top:6px' }, '配信していないときはテスト用の記録に入ります。配信中に送ると、OBSの演出にも出ます（URLに test=0 を付けると、配信中のテストは出ません）。'));
 }
 
+/** ギフト画像（小さな写しを使う。取れなければ元の画像） */
+const giftImg = (url, px) => el('img', { src: `/gift-icon?s=${px * 2}&u=${encodeURIComponent(url)}`, width: px, height: px, loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer', style: `width:${px}px;height:${px}px;object-fit:contain;vertical-align:middle` });
+
 function giftNamesCard() {
   const box = el('div', { class: 'muted' }, '読み込み中…');
   const inputs = new Map();
@@ -1055,7 +1067,7 @@ function giftNamesCard() {
       list.map(g => {
         const inp = el('input', { type: 'text', value: names[g.id] ?? '', placeholder: g.name || '', maxlength: 40, style: 'width:180px' });
         inputs.set(String(g.id), inp);
-        return el('tr', {}, el('td', {}, g.icon ? el('img', { src: g.icon, referrerpolicy: 'no-referrer', style: 'width:28px;height:28px;object-fit:contain;vertical-align:middle' }) : ''),
+        return el('tr', {}, el('td', {}, g.icon ? giftImg(g.icon, 28) : ''),
           el('td', {}, g.name || '（名前なし）', el('span', { class: 'small muted' }, `　ID ${g.id}`)), el('td', { class: 'num' }, fmt(g.coins)),
           el('td', {}, inp, auto[g.id] && auto[g.id] === names[g.id] ? el('span', { class: 'tag', style: 'margin-left:6px', title: 'TikTok公式のライブ画面に表示された名前を、ギフトの画像で照合して入れました' }, '公式画面から') : null));
       })));

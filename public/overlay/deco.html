@@ -474,8 +474,13 @@ function imageFor(url) {
     im.referrerPolicy = 'no-referrer';
     // ふちを整えるには画素を読む許可（CORS）が要る。許可が無い画像は、そのまま読み直す
     im.crossOrigin = 'anonymous';
-    im.onerror = () => { if (im.crossOrigin) { im.crossOrigin = null; im.removeAttribute('crossorigin'); im.src = url; } else im.failed = true; };
-    im.src = url;
+    // まずアプリが用意した小さな写し（同じ場所から出すので画素も読める）。取れなければ元の画像
+    im.onerror = () => {
+      if (!im.triedOriginal) { im.triedOriginal = true; im.src = url; }
+      else if (im.crossOrigin) { im.crossOrigin = null; im.removeAttribute('crossorigin'); im.src = url; }
+      else im.failed = true;
+    };
+    im.src = '/gift-icon?s=256&u=' + encodeURIComponent(url);
     images.set(url, im);
   }
   return images.get(url);

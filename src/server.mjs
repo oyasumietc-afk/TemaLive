@@ -13,6 +13,7 @@ import { TRIGGER_EVENTS, ACTION_TYPES } from './triggers.mjs';
 import { MEDIA_EXT, safeMediaName, exportBundle, importBundle } from './portable.mjs';
 import { readFileSync } from 'node:fs';
 import { createUpdateChecker } from './update.mjs';
+import { createGiftIconCache } from './gifticons.mjs';
 
 const PKG = (() => { try { return JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')); } catch { return {}; } })();
 const APP_VERSION = PKG.version ?? '';
@@ -37,9 +38,10 @@ const ts = ms => (ms ? new Date(ms).toLocaleString('ja-JP') : '');
 
 const TEST_USERS = [['1001', 'さくら', 'sakura_test'], ['1002', 'ゆうと', 'yuto_test'], ['1003', 'みなみ', 'minami_test'], ['1004', 'Ken', 'ken_test'], ['1005', 'あおい', 'aoi_test']];
 
-export async function createServer({ dir, port = 21213, host = '127.0.0.1', updateCheck = true, appVersion = APP_VERSION, onUpdate = () => {} } = {}) {
+export async function createServer({ dir, port = 21213, host = '127.0.0.1', updateCheck = true, appVersion = APP_VERSION, onUpdate = () => {}, resizeImage = null } = {}) {
   const store = new Store(dir);
   const mediaDir = join(dir, 'media');
+  const icons = createGiftIconCache({ dir: join(dir, 'gift-icons'), resize: resizeImage });
   await mkdir(mediaDir, { recursive: true });
   const obs = new ObsClient();
   const engine = new Engine({ store, obs });
@@ -259,6 +261,18 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
       }
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
       if (VENDOR[p]) return await serveFile(req, res, VENDOR[p]);
+      if (p === '/gift-icon') {
+        // ギフト画像の小さな写し（取れなければ元の画像の場所へ回す）
+        const u = url.searchParams.get('u') ?? '';
+        try {
+          const icon = await icons.get(u, Number(url.searchParams.get('s')) || 56);
+          res.writeHead(200, { 'content-type': icon.type, 'cache-control': 'public, max-age=604800, immutable', 'access-control-allow-origin': '*' });
+          return res.end(req.method === 'HEAD' ? undefined : icon.body);
+        } catch (e) {
+          if (e.message === 'ICON_URL') throw new HttpError(400, 'Bad icon url');
+          res.writeHead(302, { location: u, 'cache-control': 'no-store' }); return res.end();
+        }
+      }
       const routes = { '/': 'index.html', '/overlay/goal': 'overlay/goal.html', '/overlay/alerts': 'overlay/alerts.html', '/overlay/feed': 'overlay/feed.html', '/overlay/ranking': 'overlay/ranking.html', '/overlay/jar': 'overlay/jar.html', '/overlay/deco': 'overlay/deco.html' };
       const rel = routes[p] ?? decodeURIComponent(p).replace(/^\/+/, '');
       const file = resolve(PUBLIC, rel);

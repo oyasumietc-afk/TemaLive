@@ -15,6 +15,18 @@ else {
   if (!fs.existsSync(path.join(app.getPath('userData'), 'data')) && fs.existsSync(path.join(oldDir, 'data'))) app.setPath('userData', oldDir);
 }
 
+// ギフト画像を表示する大きさまで縮めて PNG にする（縮められない形式なら null で、元の画像を使う）
+function shrinkImage(buf, size) {
+  const { nativeImage } = require('electron');
+  const img = nativeImage.createFromBuffer(buf);
+  if (img.isEmpty()) return null;
+  const { width, height } = img.getSize();
+  if (!width || !height) return null;
+  const k = Math.min(1, size / Math.max(width, height));
+  const out = k < 1 ? img.resize({ width: Math.max(1, Math.round(width * k)), height: Math.max(1, Math.round(height * k)), quality: 'best' }) : img;
+  return out.toPNG();
+}
+
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
@@ -26,7 +38,7 @@ else {
     try {
       // 確認用：テストのデータで動かすときだけ、古い版のふりをして更新の流れを試せる
       const testVersion = process.env.LIVEDECK_TEST_DATA && process.env.LIVEDECK_TEST_VERSION;
-      local = await createServer({ dir: dataDir, port: PORT, onUpdate: u => askUpdate(u), ...(testVersion ? { appVersion: testVersion } : {}) });
+      local = await createServer({ dir: dataDir, port: PORT, onUpdate: u => askUpdate(u), resizeImage: shrinkImage, ...(testVersion ? { appVersion: testVersion } : {}) });
     } catch (error) {
       const msg = error && error.code === 'EADDRINUSE'
         ? `ポート ${PORT} が他のアプリで使われているため起動できません。\nTemaLiveが既に起動していないか、タスクマネージャーで確認してください。`

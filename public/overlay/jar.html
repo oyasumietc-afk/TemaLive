@@ -110,8 +110,9 @@ function imageFor(url) {
   if (!images.has(url)) {
     const img = new Image();
     img.referrerPolicy = 'no-referrer';
-    img.onerror = () => { img.failed = true; };
-    img.src = url;
+    // まずアプリが用意した小さな写し（数MBある画像もあるため）。取れなければ元の画像
+    img.onerror = () => { if (!img.triedOriginal) { img.triedOriginal = true; img.src = url; } else img.failed = true; };
+    img.src = '/gift-icon?s=256&u=' + encodeURIComponent(url);
     images.set(url, img);
   }
   return images.get(url);
