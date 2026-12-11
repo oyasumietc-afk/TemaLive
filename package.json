@@ -1,7 +1,7 @@
 {
   "name": "temalive",
   "productName": "TemaLive",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "private": true,
   "type": "module",
   "description": "TikTok LIVE の記録・目標・OBS連動ツール",
