@@ -160,6 +160,14 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
       if (!seg[2] && m === 'DELETE') { if (engine.session?.id === id) throw new HttpError(409, '記録中の配信は削除できません'); store.deleteSession(id); return json(res, { ok: true }); }
       if (seg[2] === 'title' && m === 'POST') { store.renameSession(id, (await body(req)).title); return json(res, { ok: true }); }
       if (seg[2] === 'events' && m === 'GET') return json(res, { events: store.sessionEvents(id, { type: url.searchParams.get('type') || undefined, userId: url.searchParams.get('user') || undefined, limit: Math.min(2000, Number(url.searchParams.get('limit')) || 300), offset: Number(url.searchParams.get('offset')) || 0 }) });
+      if (seg[2] === 'listeners' && m === 'GET') { const d = store.sessionListeners(id); if (!d) throw new HttpError(404, '記録がありません'); return json(res, d); }
+      if (seg[2] === 'listeners.csv' && m === 'GET') {
+        const d = store.sessionListeners(id); if (!d) throw new HttpError(404, '記録がありません');
+        const rows = d.listeners.sort((a, b) => b.coins - a.coins || b.likes - a.likes);
+        return csv(res, `temalive-listeners-${d.session.account}-${new Date(d.session.started).toISOString().slice(0, 10)}.csv`, toCsv(rows, [
+          ['nickname', '名前'], ['handle', '@ID'], ['userId', 'ユーザーID'], ['coins', 'コイン'], ['gifts', 'ギフト個数'], ['likes', 'いいね'], ['comments', 'コメント数'],
+          [r => (r.follows ? 'フォロー' : ''), 'フォロー'], ['shares', 'シェア'], [r => (r.isNew ? '初見' : ''), '初見'], [r => ts(r.firstAt), '最初の反応'], [r => ts(r.lastAt), '最後の反応']]));
+      }
       if (seg[2] === 'csv' && m === 'GET') {
         const s = store.session(id); if (!s) throw new HttpError(404, '記録がありません');
         const rows = store.sessionEvents(id, { limit: 1e7 }).reverse();
@@ -174,10 +182,21 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
     }
     if (p === '/api/listeners/csv' && m === 'GET') {
       const rows = store.listListeners({ account: url.searchParams.get('account') ?? '', limit: 1e7 });
-      return csv(res, 'livedeck-listeners.csv', toCsv(rows, [['nickname', '名前'], ['handle', '@ID'], ['user_id', 'ユーザーID'], ['account', '配信アカウント'], ['coins', '累計コイン'], ['gifts', 'ギフト個数'], ['likes', 'いいね'], ['comments', 'コメント数'], ['sessions', '来訪配信数'], [r => ts(r.first_seen), '初来訪'], [r => ts(r.last_seen), '最終来訪'], ['note', 'メモ']]));
+      return csv(res, 'livedeck-listeners.csv', toCsv(rows, [['nickname', '名前'], ['handle', '@ID'], ['user_id', 'ユーザーID'], ['account', '配信アカウント'], ['coins', '累計コイン'], ['gifts', 'ギフト個数'], ['likes', 'いいね'], ['comments', 'コメント数'], ['sessions', '来訪配信数'], [r => ts(r.follow_since), 'フォローした日'], [r => ts(r.heart_since), 'ハートミーした日'], ['member_level', 'メンバーレベル'], ['gifter_level', 'ギフターレベル'], [r => ts(r.first_seen), '初来訪'], [r => ts(r.last_seen), '最終来訪'], ['note', 'メモ']]));
     }
     if (p === '/api/listeners/detail' && m === 'GET') { const d = store.listenerDetail(url.searchParams.get('account') ?? '', url.searchParams.get('user') ?? ''); if (!d) throw new HttpError(404, 'リスナーが見つかりません'); return json(res, d); }
     if (p === '/api/listeners/note' && m === 'POST') { const b = await body(req); store.setListenerNote(String(b.account ?? ''), String(b.user ?? ''), b.note); return json(res, { ok: true }); }
+    if (p === '/api/listeners/info' && m === 'POST') {
+      const b = await body(req), info = {};
+      const date = v => { if (v == null || v === '') return null; const n = Number(v); if (!Number.isFinite(n) || n < Date.UTC(2016, 0, 1) || n > Date.now() + 86400000) throw new HttpError(400, '日付が正しくありません'); return Math.floor(n); };
+      const level = v => { if (v == null || v === '') return null; const n = Number(v); if (!Number.isInteger(n) || n < 1 || n > 1000) throw new HttpError(400, 'レベルは1〜1000の数で入れてください'); return n; };
+      if ('followSince' in b) info.followSince = date(b.followSince);
+      if ('heartSince' in b) info.heartSince = date(b.heartSince);
+      if ('memberLevel' in b) info.memberLevel = level(b.memberLevel);
+      if ('gifterLevel' in b) info.gifterLevel = level(b.gifterLevel);
+      if (!store.setListenerInfo(String(b.account ?? ''), String(b.user ?? ''), info)) throw new HttpError(404, 'リスナーが見つかりません');
+      return json(res, { ok: true, profile: store.listenerDetail(String(b.account ?? ''), String(b.user ?? ''))?.profile });
+    }
     if (p === '/api/listeners/delete' && m === 'POST') { const b = await body(req); store.deleteListener(String(b.account ?? ''), String(b.user ?? '')); return json(res, { ok: true }); }
     if (p === '/api/jar' && m === 'GET') return json(res, engine.jarState());
     if (p === '/api/random' && m === 'GET') return json(res, engine.randomState(url.searchParams.get('session') || undefined));

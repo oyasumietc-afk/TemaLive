@@ -461,3 +461,86 @@ test('新しい版のお知らせ：GitHubの最新リリースと比べ、新�
   assert.equal((await createUpdateChecker({ version: '0.9.0', repo: 'someone/TemaLive', fetchImpl: reply(404, {}) }).check()).state, 'current');
   assert.equal((await createUpdateChecker({ version: '0.9.0', repo: 'someone/TemaLive', fetchImpl: async () => { throw new Error('offline'); } }).check()).state, 'failed');
 });
+
+test('配信ごとのリスナー一覧：1人1行で集計し、初見を判別する（テスト送信と他の配信は含めない）', () => {
+  const { store, done } = setup();
+  try {
+    pastVisits(store, 'old', [3]);
+    const at = Date.now();
+    const s = store.startSession({ mode: 'live', account: 'streamer', at });
+    const ev = (userId, type, extra = {}) => store.insertEvent(s.id, { type, at: at + ++msg, userId, nickname: 'n' + userId, dedupe: 'sl' + msg, ...extra });
+    ev('old', 'gift', { giftName: 'Rose', giftId: '1', unitCoins: 1, count: 5, coins: 5 });
+    ev('old', 'chat', { comment: 'こんにちは' });
+    ev('new', 'like', { count: 30 });
+    ev('new', 'like', { count: 20 });
+    ev('new', 'follow');
+    ev('new', 'chat', { comment: 'a' }); ev('new', 'chat', { comment: 'b' });
+    ev('tester', 'gift', { giftName: 'Rose', giftId: '1', unitCoins: 1, count: 100, coins: 100, test: 1 });
+    const { listeners } = store.sessionListeners(s.id);
+    const by = Object.fromEntries(listeners.map(r => [r.userId, r]));
+    assert.deepEqual(Object.keys(by).sort(), ['new', 'old']);
+    assert.equal(by.old.coins, 5); assert.equal(by.old.comments, 1); assert.equal(by.old.isNew, 0);
+    assert.equal(by.new.likes, 50); assert.equal(by.new.comments, 2); assert.equal(by.new.follows, 1); assert.equal(by.new.isNew, 1);
+    assert.equal(store.sessionListeners('nope'), null);
+  } finally { done(); }
+});
+
+test('リスナー情報：バッジからレベルを読み、フォロー・ハートミーの日は自動で入り、手入力は上書きしない', async () => {
+  const { normalize } = await import('../src/normalize.mjs');
+  const e = normalize('chat', { content: 'hi', user: { id: '9', nickname: 'N', displayId: 'n',
+    badgeList: [{ sceneType: 8, privilegeLogExtra: { level: '23' } }, { sceneType: 10, privilegeLogExtra: { level: '7' } }], followInfo: { followStatus: '1' } } });
+  assert.equal(e.gifterLevel, 23); assert.equal(e.memberLevel, 7); assert.equal(e.followStatus, 1);
+  const none = normalize('chat', { content: 'hi', user: { id: '9', nickname: 'N' } });
+  assert.equal(none.gifterLevel, null); assert.equal(none.memberLevel, null); assert.equal(none.followStatus, null);
+
+  const { store, done } = setup();
+  try {
+    const at = Date.now() - 3 * DAY;
+    const s = store.startSession({ mode: 'live', account: 'streamer', at });
+    const touch = r => { store.insertEvent(s.id, r); store.touchListener('streamer', r); };
+    touch({ type: 'chat', at, userId: '9', nickname: 'N', comment: 'hi', dedupe: 'li1', gifterLevel: 23, memberLevel: 7, followStatus: 1 });
+    touch({ type: 'follow', at: at + 1000, userId: '9', nickname: 'N', dedupe: 'li2' });
+    touch({ type: 'gift', at: at + 2000, userId: '9', nickname: 'N', giftId: '7934', giftName: 'Heart Me', unitCoins: 1, count: 1, coins: 1, dedupe: 'li3' });
+    touch({ type: 'follow', at: at + 9000, userId: '9', nickname: 'N', dedupe: 'li4' });
+    let p = store.listenerDetail('streamer', '9').profile;
+    assert.equal(p.follow_since, at + 1000); assert.equal(p.follow_src, 'auto');
+    assert.equal(p.heart_since, at + 2000); assert.equal(p.member_level, 7); assert.equal(p.gifter_level, 23); assert.equal(p.follow_status, 1);
+
+    // 手入力：日付とレベル。そのあと自動で同じ日付は上書きしないが、レベルは新しく見えた値にする
+    const old = Date.now() - 200 * DAY;
+    store.setListenerInfo('streamer', '9', { followSince: old, memberLevel: 8 });
+    touch({ type: 'follow', at: Date.now(), userId: '9', nickname: 'N', dedupe: 'li5' });
+    touch({ type: 'like', at: Date.now(), userId: '9', nickname: 'N', count: 1, dedupe: 'li6', memberLevel: 9 });
+    const d = store.listenerDetail('streamer', '9');
+    assert.equal(d.profile.follow_since, old); assert.equal(d.profile.follow_src, 'manual'); assert.equal(d.profile.heart_since, at + 2000);
+    assert.equal(d.profile.member_level, 9); assert.equal(d.profile.member_level_src, 'auto');
+    assert.deepEqual(d.levels.filter(l => l.kind === 'member').map(l => [l.level, l.src]), [[9, 'auto'], [8, 'manual'], [7, 'auto']]);
+    store.setListenerInfo('streamer', '9', { heartSince: null });
+    assert.equal(store.listenerDetail('streamer', '9').profile.heart_since, null);
+    assert.equal(store.listListeners({ account: 'streamer', sort: 'member' })[0].member_level, 9);
+    assert.equal(store.sessionListeners(s.id).listeners[0].memberLevel, 9);
+    assert.equal(store.setListenerInfo('streamer', 'nobody', { memberLevel: 1 }), false);
+  } finally { done(); }
+});
+
+test('リスナー情報：前の版の記録を開くと、記録に残っているフォロー・ハートミーから日付を埋める', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { store, dir, done } = setup();
+  try {
+    const at = Date.now() - 10 * DAY;
+    const s = store.startSession({ mode: 'live', account: 'streamer', at });
+    for (const r of [{ type: 'follow', at, userId: 'a', dedupe: 'b1' }, { type: 'gift', at: at + 5, userId: 'a', giftId: '7934', giftName: 'Heart Me', count: 1, coins: 1, dedupe: 'b2' },
+      { type: 'chat', at, userId: 'b', comment: 'x', dedupe: 'b3' }]) { store.insertEvent(s.id, r); store.touchListener('streamer', r); }
+    store.close();
+    // 前の版の形に戻す（列を消す）
+    const raw = new DatabaseSync(join(dir, 'livedeck.sqlite'));
+    for (const c of ['follow_since', 'follow_src', 'heart_since', 'heart_src', 'member_level', 'member_level_at', 'member_level_src', 'gifter_level', 'gifter_level_at', 'gifter_level_src', 'follow_status']) raw.exec(`ALTER TABLE listeners DROP COLUMN ${c}`);
+    raw.exec('DROP TABLE level_log'); raw.close();
+    const again = new Store(dir);
+    try {
+      assert.equal(again.listenerDetail('streamer', 'a').profile.follow_since, at);
+      assert.equal(again.listenerDetail('streamer', 'a').profile.heart_since, at + 5);
+      assert.equal(again.listenerDetail('streamer', 'b').profile.follow_since, null);
+    } finally { again.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

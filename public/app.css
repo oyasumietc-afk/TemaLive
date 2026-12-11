@@ -127,3 +127,13 @@ details > summary { cursor: pointer; font-weight: 700; }
 /* 新しい版のお知らせ */
 .updateLink { display: inline-block; margin-top: 4px; padding: 4px 10px; border-radius: 99px; background: var(--accent, #ff4d8d); color: #fff; font-weight: 700; text-decoration: none; }
 .updateLink:hover { filter: brightness(1.1); }
+th.sortable { cursor: pointer; user-select: none; }
+th.sortable:hover, th.sortable.on { color: var(--text); }
+.tableScroll { max-height: 560px; overflow: auto; }
+.infoTable th { position: static; width: 130px; }
+.infoTable td { white-space: nowrap; }
+.cellInput { width: 64px; text-align: right; padding: 3px 6px; }
+.cellInput.auto { border-color: #25d0c4; }
+th.rosterHead { color: var(--text); }
+table.roster th, table.roster td.num, table.roster td.small { white-space: nowrap; }
+table.roster td:nth-child(2) { min-width: 160px; }

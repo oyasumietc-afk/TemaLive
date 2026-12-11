@@ -10,6 +10,10 @@ const SCHEMA_VERSION = 2;
 const COUNTED = `(e.test = 0 OR s.mode = 'test')`;
 // 「集計から外すギフト」（設定）に当たるギフトはコイン・個数・人数に数えない。記録自体は残す。
 const GIFT = `(e.type='gift' AND ld_skip(e.gift_id, e.gift_name)=0)`;
+// ハートミー（ファンクラブに入るギフト）
+export const HEART_ME_ID = '7934';
+export const isHeartMe = (id, name) => String(id ?? '') === HEART_ME_ID || /^heart\s*me$/i.test(String(name ?? '').trim());
+const HEART_SQL = `e.type='gift' AND (e.gift_id='${HEART_ME_ID}' OR lower(trim(e.gift_name)) IN ('heart me','heartme'))`;
 const TOTALS = `
   COALESCE(SUM(CASE WHEN ${GIFT} THEN e.coins END),0) AS coins,
   COALESCE(SUM(CASE WHEN ${GIFT} THEN e.count END),0) AS gifts,
@@ -55,6 +59,16 @@ export class Store {
     if (!cols.has('random')) this.db.exec('ALTER TABLE events ADD COLUMN random INTEGER NOT NULL DEFAULT 0');
     if (!cols.has('memo')) this.db.exec('ALTER TABLE events ADD COLUMN memo TEXT');
     if (!cols.has('flags')) this.db.exec('ALTER TABLE events ADD COLUMN flags TEXT');
+    // リスナー情報（フォロー・ハートミーした日、メンバー・ギフターのレベル）。列を足すだけなので古い版でも開ける
+    const lcols = new Set(this.db.prepare('PRAGMA table_info(listeners)').all().map(c => c.name));
+    for (const [c, t] of [['follow_since', 'INTEGER'], ['follow_src', 'TEXT'], ['heart_since', 'INTEGER'], ['heart_src', 'TEXT'],
+      ['member_level', 'INTEGER'], ['member_level_at', 'INTEGER'], ['member_level_src', 'TEXT'],
+      ['gifter_level', 'INTEGER'], ['gifter_level_at', 'INTEGER'], ['gifter_level_src', 'TEXT'], ['follow_status', 'INTEGER']]) {
+      if (!lcols.has(c)) this.db.exec(`ALTER TABLE listeners ADD COLUMN ${c} ${t}`);
+    }
+    this.db.exec(`CREATE TABLE IF NOT EXISTS level_log(account TEXT NOT NULL, user_id TEXT NOT NULL, kind TEXT NOT NULL, level INTEGER NOT NULL, at INTEGER NOT NULL, src TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS level_log_user ON level_log(account, user_id, kind, at);`);
+    if (!lcols.has('follow_since')) this.backfillListenerDates();
     this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION};`);
     // 前回終了時に開いたままのセッションを閉じる
     this.db.exec(`UPDATE sessions SET ended = COALESCE((SELECT MAX(at) FROM events WHERE session = sessions.id), started) WHERE ended IS NULL`);
@@ -126,6 +140,50 @@ export class Store {
   touchListener(account, e) {
     if (!e.userId) return;
     this.q.upsertListener.run(account, e.userId, e.handle ?? '', e.nickname ?? '', e.avatar ?? null, e.at, e.at);
+    this.autoListenerInfo(account, e);
+  }
+
+  /** 受信データから分かるリスナー情報を記録する。日付は空のときだけ入れ、手で入れた値は上書きしない */
+  autoListenerInfo(account, e) {
+    const upd = (sql, ...a) => this.db.prepare(`UPDATE listeners SET ${sql} WHERE account=? AND user_id=?`).run(...a, account, e.userId);
+    if (e.type === 'follow') this.db.prepare(`UPDATE listeners SET follow_since=?, follow_src='auto' WHERE account=? AND user_id=? AND follow_since IS NULL`).run(e.at, account, e.userId);
+    if (e.type === 'gift' && isHeartMe(e.giftId, e.giftName)) this.db.prepare(`UPDATE listeners SET heart_since=?, heart_src='auto' WHERE account=? AND user_id=? AND heart_since IS NULL`).run(e.at, account, e.userId);
+    if (e.followStatus != null) upd('follow_status=?', e.followStatus);
+    for (const kind of ['member', 'gifter']) {
+      const lv = e[kind + 'Level'];
+      if (lv > 0) this.setLevel(account, e.userId, kind, lv, 'auto', e.at);
+    }
+  }
+
+  /** レベルを記録する（変わったときだけ履歴に残す） */
+  setLevel(account, userId, kind, level, src, at = Date.now()) {
+    if (!['member', 'gifter'].includes(kind)) throw new Error('kind');
+    const cur = this.db.prepare(`SELECT ${kind}_level AS lv, ${kind}_level_at AS at FROM listeners WHERE account=? AND user_id=?`).get(account, userId);
+    if (!cur) return false;
+    if (src === 'auto' && cur.lv === level && at - (cur.at ?? 0) < 600000) return true;   // いいねなどで何度も届くので、同じ値なら10分に1回だけ書く
+    if (level == null) { this.db.prepare(`UPDATE listeners SET ${kind}_level=NULL, ${kind}_level_at=NULL, ${kind}_level_src=NULL WHERE account=? AND user_id=?`).run(account, userId); return true; }
+    this.db.prepare(`UPDATE listeners SET ${kind}_level=?, ${kind}_level_at=?, ${kind}_level_src=? WHERE account=? AND user_id=?`).run(level, at, src, account, userId);
+    if (cur.lv !== level) this.db.prepare('INSERT INTO level_log(account,user_id,kind,level,at,src) VALUES(?,?,?,?,?,?)').run(account, userId, kind, level, at, src);
+    return true;
+  }
+
+  /** 手で入れたリスナー情報。日付は ms（null で消す）、レベルは数（null で消す）。渡さなかった項目は変えない */
+  setListenerInfo(account, userId, info = {}) {
+    if (!this.db.prepare('SELECT 1 FROM listeners WHERE account=? AND user_id=?').get(account, userId)) return false;
+    for (const k of ['follow', 'heart']) {
+      if (!(k + 'Since' in info)) continue;
+      const v = info[k + 'Since'];
+      this.db.prepare(`UPDATE listeners SET ${k}_since=?, ${k}_src=? WHERE account=? AND user_id=?`).run(v ?? null, v == null ? null : 'manual', account, userId);
+    }
+    for (const k of ['member', 'gifter']) if (k + 'Level' in info) this.setLevel(account, userId, k, info[k + 'Level'], 'manual');
+    return true;
+  }
+
+  /** これまでの記録から、フォロー・ハートミーした日を埋める（初回だけ） */
+  backfillListenerDates() {
+    const live = `FROM events e JOIN sessions s ON s.id=e.session WHERE s.mode='live' AND e.test=0 AND s.account=listeners.account AND e.user_id=listeners.user_id`;
+    this.db.exec(`UPDATE listeners SET follow_since=(SELECT MIN(e.at) ${live} AND e.type='follow'), follow_src='auto' WHERE follow_since IS NULL AND EXISTS(SELECT 1 ${live} AND e.type='follow')`);
+    this.db.exec(`UPDATE listeners SET heart_since=(SELECT MIN(e.at) ${live} AND ${HEART_SQL}), heart_src='auto' WHERE heart_since IS NULL AND EXISTS(SELECT 1 ${live} AND ${HEART_SQL})`);
   }
 
   sessionTotals(id) {
@@ -175,7 +233,8 @@ export class Store {
   }
 
   listListeners({ account = '', q = '', sort = 'coins', limit = 100, offset = 0 } = {}) {
-    const sorts = { coins: 'coins DESC', likes: 'likes DESC', gifts: 'gifts DESC', comments: 'comments DESC', sessions: 'sessions DESC', last: 'l.last_seen DESC', first: 'l.first_seen DESC' };
+    const sorts = { coins: 'coins DESC', likes: 'likes DESC', gifts: 'gifts DESC', comments: 'comments DESC', sessions: 'sessions DESC', last: 'l.last_seen DESC', first: 'l.first_seen DESC',
+      follow: 'l.follow_since IS NULL, l.follow_since ASC', heart: 'l.heart_since IS NULL, l.heart_since ASC', member: 'COALESCE(l.member_level,0) DESC', gifter: 'COALESCE(l.gifter_level,0) DESC' };
     const order = sorts[sort] ?? sorts.coins;
     const like = `%${String(q).replace(/[%_]/g, m => '\\' + m)}%`;
     return this.db.prepare(`SELECT l.*, COALESCE(a.coins,0) AS coins, COALESCE(a.gifts,0) AS gifts, COALESCE(a.likes,0) AS likes,
@@ -202,7 +261,8 @@ export class Store {
     const gifts = this.db.prepare(`SELECT e.gift_id AS giftId, MAX(e.gift_name) AS giftName, ld_label(e.gift_id, MAX(e.gift_name)) AS giftLabel, SUM(e.count) AS count, SUM(e.coins) AS coins, MAX(ld_skip(e.gift_id, e.gift_name)) AS excluded
       ${base} AND e.type='gift' GROUP BY e.gift_id ORDER BY coins DESC`).all(account, userId);
     const recent = this.db.prepare(`SELECT e.* ${base} AND e.type IN ('gift','chat','follow','share') ORDER BY e.at DESC LIMIT 100`).all(account, userId);
-    return { profile, totals, perSession, gifts, recent };
+    const levels = this.db.prepare('SELECT kind, level, at, src FROM level_log WHERE account=? AND user_id=? ORDER BY at DESC LIMIT 100').all(account, userId);
+    return { profile, totals, perSession, gifts, recent, levels };
   }
 
   /**
@@ -278,6 +338,23 @@ export class Store {
     return this.db.prepare(`SELECT DISTINCT user_id AS u FROM events WHERE session=? AND user_id<>''${activeOnly ? " AND type<>'member'" : ''}`).all(id).map(r => r.u);
   }
 
+  /** 配信に来た人の一覧（1人1行。集計対象のみ。isNew はこの配信アカウントの他の配信に来たことが無い人） */
+  sessionListeners(id) {
+    const session = this.session(id);
+    if (!session) return null;
+    const rows = this.db.prepare(`SELECT e.user_id AS userId, MAX(e.nickname) AS nickname, MAX(l.handle) AS handle, MAX(l.avatar) AS avatar, MAX(l.note) AS note, MAX(l.member_level) AS memberLevel, MAX(l.gifter_level) AS gifterLevel,
+        COALESCE(SUM(CASE WHEN ${GIFT} THEN e.coins END),0) AS coins, COALESCE(SUM(CASE WHEN ${GIFT} THEN e.count END),0) AS gifts,
+        COALESCE(SUM(CASE WHEN e.type='like' THEN e.count END),0) AS likes, COALESCE(SUM(e.type='chat'),0) AS comments,
+        COALESCE(SUM(e.type='follow'),0) AS follows, COALESCE(SUM(e.type='share'),0) AS shares, MIN(e.at) AS firstAt, MAX(e.at) AS lastAt
+      FROM events e JOIN sessions s ON s.id=e.session LEFT JOIN listeners l ON l.account=s.account AND l.user_id=e.user_id
+      WHERE e.session=? AND e.user_id<>'' AND ${COUNTED} GROUP BY e.user_id`).all(id);
+    if (session.mode === 'live') {
+      const seen = this.db.prepare(`SELECT 1 FROM events x JOIN sessions sx ON sx.id=x.session WHERE x.user_id=? AND x.session<>? AND sx.mode='live' AND sx.account=? AND x.test=0 AND sx.started<? LIMIT 1`);
+      for (const r of rows) r.isNew = seen.get(r.userId, id, session.account, session.started) ? 0 : 1;
+    }
+    return { session, listeners: rows };
+  }
+
   /** 配信内のランキング（集計対象のみ） */
   sessionRanking(id) {
     return this.db.prepare(`SELECT e.user_id AS userId, MAX(e.nickname) AS nickname,
@@ -310,6 +387,7 @@ export class Store {
     try {
       this.db.prepare(`DELETE FROM events WHERE user_id=? AND session IN (SELECT id FROM sessions WHERE account=?)`).run(userId, account);
       this.db.prepare('DELETE FROM listeners WHERE account=? AND user_id=?').run(account, userId);
+      this.db.prepare('DELETE FROM level_log WHERE account=? AND user_id=?').run(account, userId);
       this.db.exec('COMMIT');
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }

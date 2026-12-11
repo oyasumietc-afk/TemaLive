@@ -21,6 +21,8 @@ function avatarOf(u = {}) {
   return typeof url === 'string' && /^https:\/\//.test(url) ? url.slice(0, 1000) : null;
 }
 
+const SCENE_NAMES = { 8: 'USER_GRADE', 10: 'FANS' };
+
 export const EVENT_TYPES = ['gift', 'like', 'follow', 'share', 'chat', 'member', 'roomUser'];
 
 /**
@@ -50,6 +52,12 @@ export function normalize(type, p = {}, now = Date.now()) {
     msgId: firstId(p.common?.msgId, p.msgId, p.event?.msgId) || null,
     userId, handle, nickname, avatar: avatarOf(u),
   };
+  // 名前の横に出るバッジ：8=ギフターレベル、10=メンバー（ファンクラブ）レベル。フォローしているか（0=していない 1=フォロー 2=相互）
+  const lv = scene => { const x = (Array.isArray(u.badgeList) ? u.badgeList : []).find(b => b && (b.sceneType === scene || b.sceneType === SCENE_NAMES[scene]));
+    return num(x?.privilegeLogExtra?.level, 1000) || null; };
+  e.gifterLevel = lv(8) ?? (num(u.payGrade?.level, 1000) || null);
+  e.memberLevel = lv(10);
+  e.followStatus = u.followInfo ? num(u.followInfo.followStatus, 10) : null;
 
   if (type === 'gift') {
     const g = p.gift ?? {}, x = p.extendedGiftInfo ?? {};
