@@ -17,6 +17,7 @@
 //         | sakura（桜の木）| halloween（ハロウィンのかぼちゃ）| tanabata（七夕の笹）
 // &color=green|dark|snow（ツリーの色）&spin=0|1|2（回転：止める・ゆっくり・ふつう。ツリーとケーキ）
 // &goal=100（ケーキ：このギフト数でロウソク9本すべてに火がつき、お祝いの花火が上がる）
+// &pilemax=160（ツリーで木の下に積もる最大の個数。無ければ雪の広さから決める）
 // &max=60（飾る最大の個数。超えたら「古くて安い」飾りから入れ替わる）&size=1（飾りの大きさの倍率）
 // &pile=0（入れ替わった飾りを下に積もらせず、その場で消す。既定は画面いっぱいまで積もる）
 // &rank=1（飾りランキングを最初から出しておく。ふだんはアプリのスイッチで出し入れする）&rankn=5（ランキングに出す人数）
@@ -37,6 +38,12 @@ const ONLY = (q.get('only') ?? '').split(/[,、]/).map(s => s.trim().toLowerCase
 const LABEL = ['count', 'coins'].includes(q.get('label')) ? q.get('label') : 'none';
 const SHOW_TEST = q.get('test') !== '0';
 const PILE = q.get('pile') !== '0';
+// ツリーは少し上から見下ろす向きで描き、外れたギフトは木の下の地面へ3次元の物理演算で落ちる
+// &tilt=25（見下ろす角度。10〜45度）
+const V3 = DESIGN === 'tree';
+const TILT = Math.min(45, Math.max(10, Number(q.get('tilt')) || 25)) * Math.PI / 180, TC = Math.cos(TILT), TS = Math.sin(TILT);
+let zb = null;               // 奥行き（手前ほど大きい）。下書きの各ドットに何が一番手前かを覚える
+const put3 = (x, y, c, d) => { x = Math.round(x); y = Math.round(y); if (x < 0 || y < 0 || x >= GW || y >= GH) return; const i = y * GW + x; if (d > zb[i]) { zb[i] = d; buf[i] = c; } };
 const RANK_N = Math.min(10, Math.max(3, Number(q.get('rankn')) || 5));
 let showRank = q.get('rank') === '1';
 
@@ -137,12 +144,6 @@ const DESIGNS = {};
   };
   DESIGNS.tree = {
     spin: true, hook: 'hook', fx: 'snow',
-    layout() {
-      // 上に星と（てっぺんの）ギフトが入るだけの余白をとる
-      const need = (STAR.length - 1) * G.k + (TOP ? bestDots() + 4 : 3);
-      G.cx = GW / 2; G.top = Math.max(GH * 0.12, need); G.base = GH * 0.83; G.trunk = GH * 0.9;
-      G.h = G.base - G.top; G.R = Math.min(GW * 0.42, G.h * 0.42);
-    },
     // 円すいの表面に、下ほど多くなるように並べる（黄金角で散らす）。飛び飛びの順に使い、全体に均等に増えていく
     slots(n) {
       const s = [];
@@ -150,47 +151,70 @@ const DESIGNS = {};
       let step = Math.round(n * 0.382) || 1; while (gcd(step, n) !== 1) step++;
       return Array.from({ length: n }, (_, k) => s[(k * step + Math.floor(n / 2)) % n]);
     },
-    pos(s, rot) { const ph = s.a + rot, r = width(s.t) * 0.86; return { x: G.cx + r * Math.sin(ph), y: G.top + s.t * G.h, depth: Math.cos(ph) }; },
     best() { return { x: G.cx, y: G.top - 1 - (STAR.length - 2) * G.k - bestDots() / 2 - 1 }; },
-    floor() { const rw = G.R * 1.15; return { y: G.trunk + Math.max(2, G.R * 0.09) * 0.4, x0: G.cx - rw, x1: G.cx + rw }; },
+  };
+  Object.assign(DESIGNS.tree, {
+    // 地面（雪）の円盤の真ん中を原点に、横 x・高さ Y・手前 z の3次元で考える。画面へは真上から TILT だけ傾けて写す
+    layout() {
+      const need = (STAR.length - 1) * G.k + (TOP ? bestDots() + 4 : 3);
+      G.cx = GW / 2; G.Rg = GW * 0.47;
+      G.Y0 = GH - 2 - G.Rg * TS;                       // 地面の真ん中が来る画面の高さ
+      G.Yt = (G.Y0 - need) / TC; G.Yb = G.Yt * 0.14;   // てっぺんと、葉のいちばん下の高さ
+      G.h = G.Yt - G.Yb; G.R = Math.min(GW * 0.4, G.h * 0.42); G.tw = Math.max(2, G.R * 0.13);
+      G.top = G.Y0 - G.Yt * TC;
+    },
+    radius: Y => Y > G.Yt || Y < G.Yb ? 0 : width((G.Yt - Y) / G.h),
+    pos(s, rot) {
+      const ph = s.a + rot, Y = G.Yt - s.t * G.h, r = width(s.t) * 0.92, x = r * Math.sin(ph), z = r * Math.cos(ph);
+      return { x: G.cx + x, y: G.Y0 - Y * TC + z * TS, depth: Math.cos(ph), w: { x, y: Y, z, ph } };
+    },
     draw(now, rot) {
-      const { cx, top, base, h } = G;
-      // 地面の雪
-      const rw = G.R * 1.15, ry = Math.max(2, G.R * 0.09);
-      region(cx - rw, G.trunk - ry, cx + rw, G.trunk + ry, (x, y) => { const X = (x - cx) / rw, Y = (y - G.trunk) / ry; return X * X + Y * Y > 1 ? 0 : Y < -0.3 ? SNOWC : SNOWS; });
+      zb.fill(-1e9);
+      const { cx, Y0, Rg, Yt, Yb, h, tw } = G, ry = Rg * TS;
+      // 地面の雪（いちばん奥なので奥行きは見ない）。木の真下は少し影
+      region(cx - Rg, Y0 - ry, cx + Rg, Y0 + ry, (x, y) => {
+        const X = x - cx, Z = (y - Y0) / TS, d = Math.hypot(X, Z);
+        return d > Rg ? 0 : d > Rg - 1.5 || d < G.R * 0.85 ? SNOWS : SNOWC;
+      });
+      const P3 = (X, Y, Z, c, bias = 0) => put3(cx + X, Y0 - Y * TC + Z * TS, c, Z * TC + Y * TS + bias);
       // 幹
-      const tw = Math.max(2, G.R * 0.13);
-      for (let y = Math.floor(base - 2); y < G.trunk; y++) for (let x = -tw; x <= tw; x++) put(cx + x, y, TRUNK[x < -tw * 0.3 ? 0 : x > tw * 0.4 ? 2 : 1]);
-      // 葉：回る針葉の模様（角度で縞を作り、回転に合わせて横に流れる）
-      for (let y = Math.floor(top); y < base; y++) {
-        const t = (y - top) / h, w = width(t), seg = t * TIERS, f = seg - Math.floor(seg);
-        for (let x = Math.floor(cx - w); x <= Math.ceil(cx + w); x++) {
-          const u = (x + 0.5 - cx) / w;
-          if (u < -1 || u > 1) continue;
-          const a = Math.asin(u), band = Math.floor((a + rot) * 11 / Math.PI + t * 7);
-          const n = hash(((band % 22) + 22) % 22, y);
-          let s = Math.floor((Math.cos(a) * 0.75 + (u > 0 ? 0.18 : -0.05)) * 2.6 + n * 1.3 - 0.4);
-          if (f > 0.9 && n > 0.25) s = 4;   // 段のふち
-          put(x, y, s >= 4 ? RIM : LEAF[Math.max(0, Math.min(3, s))]);
+      const nt = Math.ceil(Math.PI * 2 * tw / 0.5);
+      for (let Y = 0; Y <= Yb + 0.5; Y += 0.5) for (let k = 0; k < nt; k++) {
+        const ph = k / nt * Math.PI * 2, sn = Math.sin(ph), c = Math.cos(ph);
+        if (c < -0.4) continue;
+        P3(tw * sn, Y, tw * c, TRUNK[sn < -0.3 ? 0 : sn > 0.4 ? 2 : 1]);
+      }
+      // 葉：円すいの表面を細かく打って、手前のものだけ残す（上から見ると段の上の面も見える）
+      for (let iy = 0, Y = Yt; Y >= Yb; iy++, Y -= 0.5) {
+        const t = (Yt - Y) / h, w = width(t), seg = t * TIERS, f = seg - Math.floor(seg);
+        const n = Math.max(8, Math.ceil(Math.PI * 2 * w / 0.6));
+        for (let k = 0; k < n; k++) {
+          const ph = k / n * Math.PI * 2, c = Math.cos(ph);
+          if (c < -0.5) continue;
+          const sn = Math.sin(ph), a = ph - rot, band = Math.floor(a * 11 / Math.PI + t * 7);
+          const nz = hash(((band % 22) + 22) % 22, iy >> 1);
+          let sh = Math.floor((c * 0.6 + sn * 0.2 + 0.25) * 2.6 + nz * 1.3 - 0.4);
+          if (f > 0.9 && nz > 0.25) sh = 4;   // 段のふち
+          P3(w * sn, Y, w * c, sh >= 4 ? RIM : LEAF[Math.max(0, Math.min(3, sh))]);
         }
       }
-      // モール（金色のらせん）と電球：表側だけ見える
-      const turns = 3.2, steps = Math.ceil(h * 6);
+      // モールと電球（葉の少し外側。奥にあるものは葉に隠れる）
+      const turns = 3.2, steps = Math.ceil(h * 8);
       for (let i = 0; i < steps; i++) {
-        const s = i / steps, t = 0.07 + 0.9 * s, ph = s * Math.PI * 2 * turns + rot, c = Math.cos(ph);
-        if (c > 0.05) put(cx + width(t) * 0.96 * Math.sin(ph), top + t * h, c > 0.6 ? GOLD_L : GOLD);
+        const s = i / steps, t = 0.07 + 0.9 * s, ph = s * Math.PI * 2 * turns + rot, r = width(t) * 0.98;
+        P3(r * Math.sin(ph), Yt - t * h, r * Math.cos(ph), Math.cos(ph) > 0.6 ? GOLD_L : GOLD, 0.6);
       }
       const NB = Math.round(10 + G.R * 0.7);
       for (let i = 0; i < NB; i++) {
-        const s = (i + 0.5) / NB, t = 0.1 + 0.86 * s, ph = s * Math.PI * 2 * turns + Math.PI + rot;
-        if (Math.cos(ph) < 0.1) continue;
+        const s = (i + 0.5) / NB, t = 0.1 + 0.86 * s, ph = s * Math.PI * 2 * turns + Math.PI + rot, r = width(t) * 0.97;
         const on = ((now / 600 + i * 0.37) % 2) < 1.4, col = on ? BULBS[i % BULBS.length] : LEAF[0];
-        const x = cx + width(t) * 0.93 * Math.sin(ph), y = top + t * h;
-        put(x, y, col); if (on && G.R > 30) { put(x + 1, y, col); put(x, y + 1, col); put(x + 1, y + 1, col); }
+        const X = r * Math.sin(ph), Y = Yt - t * h, Z = r * Math.cos(ph);
+        P3(X, Y, Z, col, 0.8); if (on && G.R > 30) { P3(X + 1, Y, Z, col, 0.8); P3(X, Y - 1, Z, col, 0.8); P3(X + 1, Y - 1, Z, col, 0.8); }
       }
-      drawStar(cx, top - 1, now, G.k);
+      g3Frame(now);          // 地面に落ちたギフト（奥行きを見ながら、同じ下書きに描く）
+      drawStar(cx, G.top - 1, now, G.k);
     },
-  };
+  });
 }
 
 // ---------- 誕生日ケーキ（回る3段ケーキ。ギフトがたまるとロウソクに火がつく） ----------
@@ -463,6 +487,261 @@ const DESIGNS = {};
 const D = DESIGNS[DESIGN];
 
 // ---------- 画面の大きさ ----------
+// ---------- 外れた飾りが積もる（物理演算） ----------
+// ツリー：少し上から見下ろした木の下の雪の上に、3次元で積もる。
+// ほかのデザイン（試作。いずれ作り直す）：同じ計算を真横から見た平面で使い、オブジェの地面（お皿など）の上と画面の下に積もる。
+// ギフトはボール（球）として、重さ（重力）・地面・木（葉の円すいと幹）・ほかのギフトとの当たりを計算する。
+// 位置の差から速さを出すやり方（ベルレ法）。止まったものは眠らせて計算を休み、ぶつかられたら起きる。
+// 地面の雪の外へは出ない（雪の縁に低い柵があるものとみる）。
+// 積もる最大の個数：&pilemax で決める。無ければ、ツリーは雪の広さから（ひと並べ半ほど）、ほかは画面いっぱいになるくらい
+let G3_MAX = 160;
+function g3Cap() {
+  if (Number(q.get('pilemax'))) return Math.min(1000, Math.max(20, Number(q.get('pilemax'))));
+  if (V3) return Math.max(30, Math.round(Math.PI * G.Rg * G.Rg / (baseDots() ** 2) * 1.2));
+  const f = g3.floor; let area = 0;
+  for (let x = 0; x < GW; x++) area += f && x >= f.x0 && x <= f.x1 ? Math.max(0, GH - f.top) : GH;
+  return Math.max(10, Math.floor(area * 0.8 / (baseDots() ** 2 * 1.1)));   // ギフトの平均の大きさを基本の約1.3倍とみる
+}
+const g3 = { bodies: [], leaving: [], floor: null, acc: 0, last: 0, head: null, next: null, px: new Map(),
+  frame: 0, stats: { stepMs: 0, drawMs: 0, awake: 0, bodies: 0, settleMs: 0, settleSteps: 0 } };
+window.__g3 = g3;
+const G3_DT = 1 / 60;
+let reloading = false;   // 読み直しの間は、ギフトを木から落とさずに地面にばらまく（最後にまとめて落ち着かせる）
+const g3Grav = () => V3 ? 9.8 * G.Yt / 1.8 : 9.8 * GH / 2.5;   // 木の高さを1.8m（ほかは画面の高さを2.5m）とみた重力（ドット/秒²）
+// 平面（ツリー以外）のときの位置：x は画面の横（ドット）、y は画面の下からの高さ、z はいつも0
+const g3Proj = b => V3 ? [G.cx + b.x, G.Y0 - b.y * TC + b.z * TS, b.z * TC + b.y * TS] : [b.x, GH - b.y, 0];
+function g3Add(o, now, animate) {
+  const r = o.dots * 0.42, s = slots[o.slot], pos = D.pos(s, rot, now), p = pos.w;
+  const b = { item: o.item, n: o.n, color: o.color, dots: o.dots, r, sleep: false, still: 0, ang: 0, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, contact: false };
+  if (!V3) {
+    // 平面：飾りのあった所から、少し横向きの勢いで落ちる。読み直しの分は、あとで下から並べる
+    if (reloading) b.unplaced = true;
+    else {
+      const hangLen = D.hook === 'string' ? s.len : 0;
+      b.x = Math.max(r, Math.min(GW - r, pos.x)); b.y = GH - (pos.y + (hangLen ? hangLen + o.dots / 2 : 0));
+      b.vx = (hash(o.n, 5) - 0.5) * 0.6;
+    }
+  } else if (!reloading) {
+    // 配信中（待ちが多くて急いで飾った分も）：葉のすぐ外から、回っている勢い（横向き）と少し外へ押し出される勢いで落ちる
+    const d = Math.hypot(p.x, p.z) || 1, k = (D.radius(p.y) + r) / d;
+    b.x = p.x * k; b.y = p.y; b.z = p.z * k;
+    const v = { x: SPIN * b.z + p.x / d * 12, y: 6, z: -SPIN * b.x + p.z / d * 12 };
+    b.vx = v.x * G3_DT; b.vy = v.y * G3_DT; b.vz = v.z * G3_DT;
+  } else {
+    // 読み直し：木のまわりの地面の上にばらまいて、あとで落ち着かせる
+    const a = hash(o.n, 11) * Math.PI * 2, r0 = G.R * 0.7, rad = r0 + hash(o.n, 13) * Math.max(1, G.Rg - r - r0);
+    b.x = rad * Math.sin(a); b.z = rad * Math.cos(a); b.y = r + hash(o.n, 17) * G.Yt * 0.5;
+  }
+  g3.bodies.push(b);
+  while (g3.bodies.length > G3_MAX) g3RemoveLowest(now, animate);
+}
+function g3RemoveLowest(now, animate) {
+  let lo = null, ls = 0;
+  for (const b of g3.bodies) { const s = keepScore(b.item.unitCoins, b.n, seq, G3_MAX); if (!lo || s < ls) { lo = b; ls = s; } }
+  if (!lo) return;
+  g3.bodies.splice(g3.bodies.indexOf(lo), 1);
+  if (animate) { lo.dying = now; g3.leaving.push(lo); }
+  // まわりと上にあったものを起こす（下が抜けたら落ちる）
+  const reach = lo.r * 2 + 12;
+  for (const b of g3.bodies) if (b.sleep && Math.abs(b.x - lo.x) < reach && Math.abs(b.z - lo.z) < reach && b.y > lo.y - lo.r) g3Wake(b);
+}
+function g3Wake(b) { b.sleep = false; b.still = 0; }
+// 面に触れたとき：めり込んだ分だけ押し戻し、面へ向かう速さだけを消す（少しだけはね返る）。面に沿った速さは摩擦で減らす
+// （押し戻しを速さに変えないので、積もった山が勝手に跳ねたり震えたりしない）
+function g3Touch(b, nx, ny, nz, depth, mu) {
+  b.x += nx * depth; b.y += ny * depth; b.z += nz * depth;
+  if (ny > 0.3) b.sup = true;   // 下から支えられている
+  const vn = b.vx * nx + b.vy * ny + b.vz * nz;
+  if (vn < 0) { const k = vn * (vn < -0.8 ? 1.2 : 1); b.vx -= k * nx; b.vy -= k * ny; b.vz -= k * nz; }
+  const v2 = b.vx * nx + b.vy * ny + b.vz * nz;
+  b.vx = v2 * nx + (b.vx - v2 * nx) * (1 - mu); b.vy = v2 * ny + (b.vy - v2 * ny) * (1 - mu); b.vz = v2 * nz + (b.vz - v2 * nz) * (1 - mu);
+}
+const g3Static = b => V3 ? g3StaticTree(b) : g3StaticFlat(b);
+// 平面：画面の下・左右の端・オブジェの地面（下まで詰まった四角とみる）との当たり
+function g3StaticFlat(b) {
+  let hit = false;
+  const r = b.r; b.z = 0; b.vz = 0;
+  if (b.y < r) { g3Touch(b, 0, 1, 0, r - b.y, 0.12); hit = true; }
+  if (b.x < r) { g3Touch(b, 1, 0, 0, r - b.x, 0.08); hit = true; }
+  if (b.x > GW - r) { g3Touch(b, -1, 0, 0, b.x - (GW - r), 0.08); hit = true; }
+  const f = g3.floor;
+  if (f && f.top > 0) {
+    const cx = Math.max(f.x0, Math.min(f.x1, b.x)), cy = Math.max(0, Math.min(f.top, b.y)), dx = b.x - cx, dy = b.y - cy, d = Math.hypot(dx, dy);
+    if (d < r) {
+      if (d > 1e-6) g3Touch(b, dx / d, dy / d, 0, r - d, 0.12);
+      else g3Touch(b, 0, 1, 0, f.top + r - b.y, 0.12);   // 中に入ってしまったものは上へ
+      hit = true;
+    }
+  }
+  return hit;
+}
+// 木の葉（段になった円すい）・幹・地面・柵との当たり
+function g3StaticTree(b) {
+  let hit = false;
+  const r = b.r, d = Math.hypot(b.x, b.z) || 1e-6, nx = b.x / d, nz = b.z / d;
+  if (b.y < r) { g3Touch(b, 0, 1, 0, r - b.y, 0.12); hit = true; }   // 地面（雪）
+  if (b.y - r < G.Yt && b.y + r > G.Yb) {
+    // 葉：その高さ（と少し下）の半径から、斜面の向きに押し出す
+    let best = 0, bn = null;
+    for (const Y of [b.y, b.y - r * 0.6]) {
+      const w = D.radius(Y); if (!w) continue;
+      const e = 0.5, dw = (D.radius(Y + e) - D.radius(Y - e)) / (2 * e) || 0;   // 上へ行くと細くなる（dw<0）
+      const k = 1 / Math.hypot(1, dw), dist = (d - w) * k;
+      if (dist < r && r - dist > best) { best = r - dist; bn = { r: k, y: -dw * k }; }
+    }
+    if (bn) { g3Touch(b, nx * bn.r, bn.y, nz * bn.r, best, 0.08); hit = true; }
+    // いちばん下の段の裏側（木の下にもぐったもの）
+    const wb = D.radius(G.Yb), d2 = Math.hypot(b.x, b.z);
+    if (b.y < G.Yb && b.y + r > G.Yb && d2 < wb) {
+      if (G.Yb - r >= r) g3Touch(b, 0, -1, 0, b.y + r - G.Yb, 0.08);
+      else g3Touch(b, b.x / d2, 0, b.z / d2, wb + r * 0.5 - d2, 0.08);
+      hit = true;
+    }
+  }
+  const d3 = Math.hypot(b.x, b.z) || 1e-6;
+  if (b.y - r < G.Yb && d3 < G.tw + r) { g3Touch(b, b.x / d3, 0, b.z / d3, G.tw + r - d3, 0.08); hit = true; }   // 幹
+  const lim = G.Rg - r * 0.8;
+  if (d3 > lim) { g3Touch(b, -b.x / d3, 0, -b.z / d3, d3 - lim, 0.08); hit = true; }   // 雪の縁の柵
+  return hit;
+}
+function g3Step() {
+  const B = g3.bodies, n = B.length, gs = g3Grav() * G3_DT * G3_DT;   // 速さは「1回の計算あたりのドット」
+  if (!n) return;
+  // 低いものから順に計算する（下で止まったことが、1回でいちばん上まで伝わるように）
+  B.sort((a, b) => a.y - b.y);
+  for (const b of B) {
+    b.sup = b.sleep;
+    if (b.sleep) continue;
+    b.vy -= gs; b.vx *= 0.998; b.vy *= 0.998; b.vz *= 0.998;
+    b.x += b.vx; b.y += b.vy; b.z += b.vz;
+  }
+  // 近くのものだけ調べるための升目
+  let rmax = 1; for (const b of B) if (b.r > rmax) rmax = b.r;
+  const cs = rmax * 2, ox = V3 ? G.Rg : 0, nx = Math.ceil((V3 ? G.Rg * 2 : GW) / cs) + 1, nz = V3 ? nx : 1;
+  const ny = Math.ceil((V3 ? G.Yt * 1.5 + 50 : GH * 1.5) / cs) + 1, nc = nx * nz * ny;
+  if (!g3.head || g3.head.length < nc) g3.head = new Int32Array(nc);
+  if (!g3.next || g3.next.length < n) g3.next = new Int32Array(Math.max(n, 64) * 2);
+  const head = g3.head, next = g3.next, cl = (v, m) => v < 0 ? 0 : v >= m ? m - 1 : v;
+  for (let it = 0; it < 4; it++) {
+    for (const b of B) if (!b.sleep && g3Static(b)) b.contact = true;
+    head.fill(-1, 0, nc);
+    for (let i = 0; i < n; i++) {
+      const b = B[i]; b.ci = cl(Math.floor((b.x + ox) / cs), nx); b.cz = cl(Math.floor((b.z + ox) / cs), nz); b.cy = cl(Math.floor(b.y / cs), ny);
+      const c = (b.cy * nz + b.cz) * nx + b.ci; next[i] = head[c]; head[c] = i;
+    }
+    for (let i = 0; i < n; i++) {
+      const a = B[i]; if (a.sleep) continue;
+      for (let dy = -1; dy <= 1; dy++) { const y = a.cy + dy; if (y < 0 || y >= ny) continue;
+        for (let dz = -1; dz <= 1; dz++) { const z = a.cz + dz; if (z < 0 || z >= nz) continue;
+          for (let dx = -1; dx <= 1; dx++) { const x = a.ci + dx; if (x < 0 || x >= nx) continue;
+            for (let j = head[(y * nz + z) * nx + x]; j >= 0; j = next[j]) {
+              if (j === i) continue;
+              const b = B[j]; if (!b.sleep && j < i) continue;   // 起きているもの同士は1回だけ
+              const ex = b.x - a.x, ey = b.y - a.y, ez = b.z - a.z, rr = a.r + b.r, d2 = ex * ex + ey * ey + ez * ez;
+              if (d2 >= rr * rr || d2 < 1e-9) continue;
+              const d = Math.sqrt(d2), ov = rr - d, ux = ex / d, uy = ey / d, uz = ez / d;
+              a.contact = true;
+              // 眠っているものは、強くぶつかられたら起きる
+              if (b.sleep && ((a.vx * ux + a.vy * uy + a.vz * uz) > 0.8 || ov > b.r * 0.5)) g3Wake(b);
+              if (b.sleep) { g3Touch(a, -ux, -uy, -uz, ov, 0.1); continue; }
+              b.contact = true;
+              // 支えられている（下で止まっている）ものの上に乗ったときは、下を床とみる（積み重なっても沈まない）
+              if (a.sup && uy > 0.3) { g3Touch(b, ux, uy, uz, ov, 0.1); continue; }
+              if (b.sup && uy < -0.3) { g3Touch(a, -ux, -uy, -uz, ov, 0.1); continue; }
+              const ma = a.r ** 3, mb = b.r ** 3, ka = mb / (ma + mb), kb = ma / (ma + mb);
+              a.x -= ux * ov * ka; a.y -= uy * ov * ka; a.z -= uz * ov * ka;
+              b.x += ux * ov * kb; b.y += uy * ov * kb; b.z += uz * ov * kb;
+              // 近づく速さを消し（少しはね返る）、こすれる速さを摩擦で減らす
+              let rx = b.vx - a.vx, ry = b.vy - a.vy, rz = b.vz - a.vz;
+              const rn = rx * ux + ry * uy + rz * uz;
+              if (rn < 0) { const j2 = rn * (rn < -0.8 ? 1.2 : 1); a.vx += j2 * ux * ka; a.vy += j2 * uy * ka; a.vz += j2 * uz * ka; b.vx -= j2 * ux * kb; b.vy -= j2 * uy * kb; b.vz -= j2 * uz * kb; }
+              rx = b.vx - a.vx; ry = b.vy - a.vy; rz = b.vz - a.vz;
+              const rn2 = rx * ux + ry * uy + rz * uz, tx = rx - rn2 * ux, ty = ry - rn2 * uy, tz = rz - rn2 * uz, mu = 0.1;
+              a.vx += tx * mu * ka; a.vy += ty * mu * ka; a.vz += tz * mu * ka; b.vx -= tx * mu * kb; b.vy -= ty * mu * kb; b.vz -= tz * mu * kb;
+            }
+          }
+        }
+      }
+    }
+  }
+  for (const b of B) if (!b.sleep && g3Static(b)) b.contact = true;
+  // 速すぎる動きは抑える。止まったら眠らせる
+  for (const b of B) {
+    if (b.sleep) continue;
+    const v2 = b.vx * b.vx + b.vy * b.vy + b.vz * b.vz, VM = 6;
+    if (v2 > VM * VM) { const k = VM / Math.sqrt(v2); b.vx *= k; b.vy *= k; b.vz *= k; }
+    b.ang += b.vx / b.r;   // 転がって見えるように、横に動いた分だけ絵を回す
+    // 1回の計算で重さが足す速さより遅い動きが続いたら、止まったとみる
+    if (v2 < gs * gs * 0.64 && b.contact) { if (++b.still > 20) { b.sleep = true; b.vx = b.vy = b.vz = 0; } }
+    else b.still = 0;
+    b.contact = false;
+  }
+}
+function g3Settle() {
+  const t0 = performance.now(); let k = 0;
+  // 平面の読み直し：古いものから順に、下から横に並べてから落ち着かせる
+  const todo = g3.bodies.filter(b => b.unplaced).sort((a, b) => a.n - b.n);
+  if (todo.length) {
+    const sp = Math.max(...todo.map(b => b.r)) * 2.05, y0 = (g3.floor?.top ?? 0) + sp / 2;
+    todo.forEach((b, i) => {
+      const per = Math.max(1, Math.floor(GW / sp)), row = Math.floor(i / per), col = i % per;
+      b.x = sp / 2 + col * sp + (row % 2) * sp * 0.25; b.y = y0 + row * sp; b.unplaced = false;
+    });
+  }
+  for (; k < 600; k++) { g3Step(); if (k > 30 && g3.bodies.every(b => b.sleep)) break; }
+  g3.stats.settleMs = performance.now() - t0; g3.stats.settleSteps = k;
+}
+// ギフトの絵の画素（ドット単位）
+function g3Pix(url, dots) {
+  const key = url + '|' + dots;
+  let p = g3.px.get(key);
+  if (p === undefined) {
+    const c = sprite(url, dots); if (!c) return null;
+    try { p = new Uint32Array(c.getContext('2d').getImageData(0, 0, dots, dots).data.buffer); } catch { p = false; }
+    g3.px.set(key, p);
+  }
+  return p || null;
+}
+const g3Col = new Map();
+function g3Draw(b, scale) {
+  const dots = b.dots, half = dots * scale / 2, [sx, sy, dc] = g3Proj(b);
+  const pix = g3Pix(b.item.icon, dots), ca = Math.cos(b.ang), sa = Math.sin(b.ang), R = Math.ceil(half * 1.42), r2 = half * half;
+  let col = g3Col.get(b.color); if (col === undefined) g3Col.set(b.color, col = rgba(b.color));
+  for (let iy = Math.floor(sy - R); iy <= sy + R; iy++) {
+    if (iy < 0 || iy >= GH) continue;
+    for (let ix = Math.floor(sx - R); ix <= sx + R; ix++) {
+      if (ix < 0 || ix >= GW) continue;
+      const u = ix + 0.5 - sx, v = iy + 0.5 - sy;
+      let c;
+      if (pix) {
+        const su = (ca * u + sa * v + half) / scale, sv = (-sa * u + ca * v + half) / scale;
+        if (su < 0 || sv < 0 || su >= dots || sv >= dots) continue;
+        c = pix[(sv | 0) * dots + (su | 0)]; if ((c >>> 24) < 128) continue;
+      } else { if (u * u + v * v > r2) continue; c = col; }
+      const q2 = (u * u + v * v) / r2, dz = dc + b.r * Math.sqrt(Math.max(0, 1 - q2)), i = iy * GW + ix;
+      if (dz > zb[i]) { zb[i] = dz; buf[i] = c; }
+    }
+  }
+}
+function g3Frame(now) {
+  const t0 = performance.now(), dt = g3.last ? Math.min(100, now - g3.last) : 0; g3.last = now;
+  g3.acc += dt; let k = 0;
+  while (g3.acc >= G3_DT * 1000 && k < 3) { g3Step(); g3.acc -= G3_DT * 1000; k++; }
+  if (k === 3) g3.acc = 0;   // 追いつけないときは遅れを捨てる
+  // 画面の上まで埋まったら（止まったものが上にはみ出したら）、値打ちの低いものを消す
+  if (++g3.frame % 30 === 0 && g3.bodies.some(b => (b.sleep || b.vy > -0.5) && g3Proj(b)[1] - b.r < 0)) g3RemoveLowest(now, true);
+  const t1 = performance.now();
+  let awake = 0;
+  for (const b of g3.bodies) { g3Draw(b, 1); if (!b.sleep) awake++; }
+  for (let i = g3.leaving.length - 1; i >= 0; i--) {
+    const b = g3.leaving[i], d = (now - b.dying) / 400;
+    if (d >= 1) { g3.leaving.splice(i, 1); continue; }
+    g3Draw(b, 1 - d);   // 小さくなって消える
+  }
+  const t2 = performance.now(), S = g3.stats, a = 0.05;
+  S.stepMs += ((t1 - t0) - S.stepMs) * a; S.drawMs += ((t2 - t1) - S.drawMs) * a; S.awake = awake; S.bodies = g3.bodies.length;
+}
+
 function layout() {
   const dpr = window.devicePixelRatio || 1;
   W = Math.round(innerWidth * dpr); H = Math.round(innerHeight * dpr);
@@ -470,7 +749,7 @@ function layout() {
   P = Math.max(2, Math.round(Math.min(W, H * 0.75) / 110));
   GW = Math.ceil(W / P); GH = Math.ceil(H / P);
   low.width = GW; low.height = GH;
-  img = lctx.createImageData(GW, GH); buf = new Uint32Array(img.data.buffer);
+  img = lctx.createImageData(GW, GH); buf = new Uint32Array(img.data.buffer); zb = new Float32Array(GW * GH);
   G.k = Math.min(GW, GH * 0.75) >= 90 ? 2 : 1;
   D.layout();
   slots = D.slots(MAX);
@@ -552,83 +831,18 @@ function hang(item, now, animate) {
 }
 // 外した飾り：下に積もらせる（pile=0 のときは、その場で消す）
 function unhang(o, now, animate) {
-  if (PILE) {
-    const s = slots[o.slot], pos = D.pos(s, rot, now), hangLen = D.hook === 'string' ? s.len : 0;
-    pileAdd(o, pos.x, pos.y + (hangLen ? hangLen + o.dots / 2 : 0), now, animate);
-  } else if (animate) { o.dying = now; leaving.push(o); }
+  if (PILE) g3Add(o, now, animate);
+  else if (animate) { o.dying = now; leaving.push(o); }
 }
 
-// ---------- 地面に積もる飾り ----------
-// 画面の横幅いっぱいをマスに分け、落ちてきた場所のマスに積む。となりのほうが低ければ転がって、山の形になる。
-// オブジェの地面（雪・お皿など）の上はそこに、それ以外は画面の下に積もる。消さずに、画面の上まで積もっていく。
-// 画面が本当にいっぱいになったときだけ、積もったものの中で残す値打ちがいちばん低いものを消し、その上にあったものが下がる。
-const pile = { cols: [], base: [], cell: 4, step: 4, x0: 0, cap: 1 }, pileLeaving = [];
-const pileDots = () => Math.max(4, Math.round(baseDots() * 0.8));
+// ---------- 積もる飾りの入れ物 ----------
+// 中身の計算は「外れた飾りが積もる（物理演算）」。ここは配置が変わったときに空にして、最大の個数を決め直すだけ
+const pile = { items: [], cap: 1 };
 function pileLayout() {
-  const f = D.floor?.() ?? { y: GH - 1, x0: 0, x1: GW };
-  const cell = pileDots(), n = Math.max(1, Math.floor(GW / cell)), x0 = (GW - n * cell) / 2, step = cell * 0.92;
-  const base = Array.from({ length: n }, (_, c) => { const x = x0 + (c + 0.5) * cell; return x >= f.x0 && x <= f.x1 ? f.y : GH - 0.5; });
-  Object.assign(pile, { cell, step, x0, base, cols: Array.from({ length: n }, () => []) });
-  pile.cap = base.reduce((a, b) => a + Math.max(0, Math.floor(b / step)), 0);
-  pileLeaving.length = 0;
-}
-const colTop = c => pile.base[c] - pile.cols[c].length * pile.step;
-const colFull = c => colTop(c) - pile.step < 0;
-function pileTarget(e, c, r) {
-  e.col = c; e.row = r;
-  e.tx = pile.x0 + (c + 0.5) * pile.cell + (hash(e.n, 7) - 0.5) * pile.cell * 0.35;
-  e.ty = pile.base[c] - (r + 0.5) * pile.step;
-}
-function pileAdd(o, x, y, now, animate) {
-  const cols = pile.cols, n = cols.length;
-  if (!n) return;
-  const e = { item: o.item, n: o.n, color: o.color, x, y, vy: 0, landed: !animate, dots: pileDots() };
-  for (;;) {
-    let c = Math.max(0, Math.min(n - 1, Math.floor((x - pile.x0) / pile.cell)));
-    // となりのほうが（半分以上）低ければ転がる。左右とも低ければ低いほう、同じなら決まった向き
-    for (let k = 0; k < n; k++) {
-      const h = colTop(c) + pile.step / 2, l = c > 0 && !colFull(c - 1) ? colTop(c - 1) : -Infinity, r = c < n - 1 && !colFull(c + 1) ? colTop(c + 1) : -Infinity;
-      if (Math.max(l, r) <= h) break;
-      c = l > r || (l === r && hash(e.n, k) < 0.5) ? c - 1 : c + 1;
-    }
-    // その列が画面の上まで届いていたら、いちばん近い空いている列
-    if (colFull(c)) {
-      let best = -1;
-      for (let d = 1; d < n && best < 0; d++) for (const cc of [c - d, c + d]) if (best < 0 && cc >= 0 && cc < n && !colFull(cc)) best = cc;
-      if (best < 0) { pileRemoveLowest(now, animate); continue; }
-      c = best;
-    }
-    pileTarget(e, c, cols[c].length); cols[c].push(e);
-    if (!animate) { e.x = e.tx; e.y = e.ty; }
-    return;
-  }
-}
-function pileRemoveLowest(now, animate) {
-  let lo = null;
-  for (const col of pile.cols) for (const e of col) if (!lo || keepScore(e.item.unitCoins, e.n, seq, pile.cap) < keepScore(lo.item.unitCoins, lo.n, seq, pile.cap)) lo = e;
-  if (!lo) return;
-  const col = pile.cols[lo.col]; col.splice(lo.row, 1);
-  for (let r = lo.row; r < col.length; r++) { pileTarget(col[r], lo.col, r); col[r].landed = !animate; if (!animate) col[r].y = col[r].ty; }
-  if (animate) { lo.dying = now; pileLeaving.push(lo); }
-}
-function drawPileItem(e, dt, now) {
-  let alpha = 1;
-  if (e.dying) { const d = (now - e.dying) / 500; if (d >= 1) return false; alpha = 1 - d; }
-  else if (!e.landed) {   // 重さで落ちて、着いたら少しはねる
-    e.vy += 160 * dt; e.y += e.vy * dt; e.x += (e.tx - e.x) * Math.min(1, dt * 5);
-    if (e.y >= e.ty) { e.y = e.ty; if (e.vy > 30) e.vy = -e.vy * 0.25; else { e.vy = 0; e.x = e.tx; e.landed = true; } }
-  }
-  const dots = e.dots, size = dots * P, px = Math.round(e.x - dots / 2) * P, py = Math.round(e.y - dots / 2) * P;
-  ctx.globalAlpha = alpha;
-  const spr = sprite(e.item.icon, dots);
-  if (spr) ctx.drawImage(spr, px, py, size, size);
-  else { ctx.fillStyle = e.color; ctx.beginPath(); ctx.arc(px + size / 2, py + size / 2, size / 2, 0, Math.PI * 2); ctx.fill(); }
-  ctx.globalAlpha = 1;
-  return true;
-}
-function drawPile(dt, now) {
-  for (const col of pile.cols) for (const e of col) drawPileItem(e, dt, now);
-  for (let i = pileLeaving.length - 1; i >= 0; i--) if (!drawPileItem(pileLeaving[i], dt, now)) pileLeaving.splice(i, 1);
+  g3.bodies = pile.items = []; g3.leaving.length = 0;
+  const f = V3 ? null : D.floor?.();
+  g3.floor = f ? { x0: f.x0, x1: f.x1, top: GH - f.y } : null;
+  pile.cap = G3_MAX = g3Cap();
 }
 
 async function reload() {
@@ -636,6 +850,7 @@ async function reload() {
   try { data = await fetch('/api/jar', { cache: 'no-store' }).then(r => r.json()); } catch { return; }
   placed.fill(null); leaving.length = 0; queue.length = 0; total = { count: 0, coins: 0 }; seq = 0; best = null;
   pileLayout();
+  reloading = true;
   const items = [];
   for (const it of data.items ?? []) {
     if (!accepts(it)) continue;
@@ -645,6 +860,8 @@ async function reload() {
   }
   // 入れ替えの決まりは前の飾りしだいなので、頭から順に飾り直す（多すぎるときは、残りうる分だけ）
   for (const it of items.slice(-(slots.length + (PILE ? pile.cap : 0)) * 4)) hang(it, performance.now(), false);
+  reloading = false;
+  if (PILE) g3Settle();   // 読み直した分は、地面の上で落ち着くまで先に計算しておく
   celebrated = total.count >= GOAL ? -1 : 0;   // 読み直したときは、お祝いをやり直さない
 }
 
@@ -767,7 +984,7 @@ function computeRank() {
     r.count++; r.pt += Math.max(0, it.unitCoins || 0);
   };
   for (const o of placed) if (o) add(o.item);
-  for (const col of pile.cols) for (const e of col) add(e.item);
+  for (const e of pile.items) add(e.item);
   rankPeople = m.size;
   rankRows = [...m.values()].sort((a, b) => b.pt - a.pt || b.count - a.count).slice(0, RANK_N);
 }
@@ -830,7 +1047,9 @@ function frame(now) {
   const gap = queue.length > 100 ? 15 : queue.length > 30 ? 40 : queue.length > 8 ? 90 : 160;
   if (queue.length && now - lastHang > gap) { hang(queue.shift(), now, true); lastHang = now; }
 
-  buf.fill(0); D.draw(now, rot); lctx.putImageData(img, 0, 0); D.post?.(now);
+  buf.fill(0); D.draw(now, rot);
+  if (PILE && !V3) { zb.fill(-1e9); g3Frame(now); }   // ツリーは、木と一緒に奥行きを見ながら描いている
+  lctx.putImageData(img, 0, 0); D.post?.(now);
   ctx.clearRect(0, 0, W, H);
   ctx.imageSmoothingEnabled = false;
   const live = placed.filter(Boolean);
@@ -841,7 +1060,6 @@ function frame(now) {
   ctx.drawImage(low, 0, 0, GW * P, GH * P);
   for (const o of front) drawOrnament(o, rot, now);
   for (let i = leaving.length - 1; i >= 0; i--) if (!drawOrnament(leaving[i], rot, now)) leaving.splice(i, 1);
-  drawPile(dt, now);
   drawBest(now);
   drawParts(dt, now);
   drawFireworks(dt, now);

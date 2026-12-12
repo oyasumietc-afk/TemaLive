@@ -506,9 +506,11 @@ test('リスナー情報：バッジからレベルを読み、フォロー・�
     assert.equal(p.follow_since, at + 1000); assert.equal(p.follow_src, 'auto');
     assert.equal(p.heart_since, at + 2000); assert.equal(p.member_level, 7); assert.equal(p.gifter_level, 23); assert.equal(p.follow_status, 1);
 
-    // 手入力：日付とレベル。そのあと自動で同じ日付は上書きしないが、レベルは新しく見えた値にする
+    // 手入力の日付は自動で上書きしない。前の版で手で入れたレベルは、新しく見えた値で置きかわる
     const old = Date.now() - 200 * DAY;
-    store.setListenerInfo('streamer', '9', { followSince: old, memberLevel: 8 });
+    store.setListenerInfo('streamer', '9', { followSince: old, memberLevel: 1 });   // レベルは手では入れられない（無視される）
+    assert.equal(store.listenerDetail('streamer', '9').profile.member_level, 7);
+    store.setLevel('streamer', '9', 'member', 8, 'manual');
     touch({ type: 'follow', at: Date.now(), userId: '9', nickname: 'N', dedupe: 'li5' });
     touch({ type: 'like', at: Date.now(), userId: '9', nickname: 'N', count: 1, dedupe: 'li6', memberLevel: 9 });
     const d = store.listenerDetail('streamer', '9');
@@ -519,7 +521,7 @@ test('リスナー情報：バッジからレベルを読み、フォロー・�
     assert.equal(store.listenerDetail('streamer', '9').profile.heart_since, null);
     assert.equal(store.listListeners({ account: 'streamer', sort: 'member' })[0].member_level, 9);
     assert.equal(store.sessionListeners(s.id).listeners[0].memberLevel, 9);
-    assert.equal(store.setListenerInfo('streamer', 'nobody', { memberLevel: 1 }), false);
+    assert.equal(store.setListenerInfo('streamer', 'nobody', { followSince: old }), false);
   } finally { done(); }
 });
 

@@ -953,7 +953,7 @@ async function renderListeners() {
   async function draw() {
     const { listeners } = await api(`/api/listeners?account=${encodeURIComponent(LQ.account)}&q=${encodeURIComponent(LQ.q)}&sort=${LQ.sort}`);
     if (!listeners.length) { box.replaceChildren(el('div', { class: 'empty' }, LQ.q ? '見つかりませんでした' : 'まだリスナーの記録がありません（配信に接続すると記録されます。テスト送信は含みません）')); return; }
-    box.replaceChildren(hint('フォロー・ハートミー（日数）とレベルは、表の中で直接入れられます。', 'listeners'),
+    box.replaceChildren(hint('フォロー・ハートミー（日数）は表の中で直接入れられます。レベルは配信中に自動で入ります。', 'listeners'),
       el('div', { class: 'tableScroll', style: 'max-height:none' }, el('table', { class: 'roster' },
       el('tr', {}, el('th', {}, ''), el('th', {}, '名前'), el('th', { title: 'よく使うスタンプ（多い順に3つ）' }, 'よく使うスタンプ'), ...['コイン', 'ギフト', 'いいね', 'コメント', '来訪'].map(h => el('th', { class: 'num' }, h)), ...['フォロー（日）', 'ハートミー（日）', 'メンバーLv', 'ギフターLv'].map(h => el('th', { class: 'num rosterHead' }, h)), el('th', {}, '最終来訪')),
       listeners.map(l => el('tr', { class: 'click', onclick: () => renderListener(l.account, l.user_id) },
@@ -961,33 +961,37 @@ async function renderListeners() {
         el('td', {}, el('b', {}, nm(l.nickname, l.handle)), el('div', { class: 'small muted' }, l.handle ? '@' + l.handle : '', !LQ.account ? `（@${l.account} の配信）` : '', l.note ? ' 📝' : '')),
         el('td', { class: 'stamps' }, (l.topEmotes ?? []).map(m => el('span', { class: 'stampN' }, stampImg(m), el('span', { class: 'small muted' }, '×' + fmt(m.n))))),
         [l.coins, l.gifts, l.likes, l.comments, l.sessions].map(v => el('td', { class: 'num' }, fmt(v))),
-        ['follow', 'heart', 'member', 'gifter'].map(k => el('td', { class: 'num' }, rosterInput(l, k))),
+        ['follow', 'heart'].map(k => el('td', { class: 'num' }, rosterInput(l, k))),
+        ['member', 'gifter'].map(k => el('td', { class: 'num', title: levelTip(l, k) }, l[k + '_level'] ? 'Lv ' + l[k + '_level'] : el('span', { class: 'muted' }, '—'))),
         el('td', { class: 'small' }, dateTime(l.last_seen)))))));
   }
   await draw();
 }
 
-// フォロー・ハートミーした日からの日数、メンバー・ギフターのレベル
-/** 名簿の表の中で直接入れる欄。日付の項目は「何日たったか」で入れる */
+// メンバー・ギフターのレベルは配信中に名前の横のバッジから自動で入る（手では入れない）
+const levelTip = (l, k) => (l[k + '_level'] ? `${md(l[k + '_level_at'])}に確認` + (l[k + '_level_src'] === 'manual' ? '（前の版で手で入力）' : '') : '配信中に自動で入ります');
+const md = ms => { if (!ms) return '—'; const d = new Date(ms); return `${d.getMonth() + 1}/${d.getDate()}`; };
+
+// フォロー・ハートミーした日からの日数
+/** 名簿の表の中で直接入れる欄。「何日たったか」で入れる */
 function rosterInput(l, k) {
-  const isDate = k === 'follow' || k === 'heart';
-  const col = isDate ? k + '_since' : k + '_level', srcCol = isDate ? k + '_src' : k + '_level_src';
-  const shown = () => (isDate ? (l[col] ? String(daysSince(l[col])) : '') : String(l[col] ?? ''));
-  const tip = () => [isDate && l[col] ? ymd(l[col]) + ' から' : '', l[srcCol] ? SRC_NAME[l[srcCol]] : ''].filter(Boolean).join('・') || '未入力';
-  const input = el('input', { type: 'number', min: isDate ? 0 : 1, max: isDate ? 4000 : 1000, step: 1, class: 'cellInput' + (l[srcCol] === 'auto' ? ' auto' : ''), placeholder: '—', value: shown(), title: tip(),
+  const col = k + '_since', srcCol = k + '_src';
+  const shown = () => (l[col] ? String(daysSince(l[col])) : '');
+  const tip = () => [l[col] ? ymd(l[col]) + ' から' : '', l[srcCol] ? SRC_NAME[l[srcCol]] : ''].filter(Boolean).join('・') || '未入力';
+  const input = el('input', { type: 'number', min: 0, max: 4000, step: 1, class: 'cellInput' + (l[srcCol] === 'auto' ? ' auto' : ''), placeholder: '—', value: shown(), title: tip(),
     onclick: e => e.stopPropagation(), onkeydown: e => { if (e.key === 'Enter') e.target.blur(); } });
   input.onchange = guard(async () => {
     const v = input.value.trim();
     if (v === shown()) return;
     const n = Number(v);
-    if (v !== '' && (!Number.isInteger(n) || n < (isDate ? 0 : 1))) { toast(isDate ? '日数は0以上の数で入れてください' : 'レベルは1以上の数で入れてください'); input.value = shown(); return; }
-    const value = v === '' ? null : isDate ? dayStart(Date.now()) - n * DAY_MS : n;
-    const key = isDate ? k + 'Since' : k + 'Level';
+    if (v !== '' && (!Number.isInteger(n) || n < 0)) { toast('日数は0以上の数で入れてください'); input.value = shown(); return; }
+    const value = v === '' ? null : dayStart(Date.now()) - n * DAY_MS;
+    const key = k + 'Since';
     try { await api('/api/listeners/info', { method: 'POST', body: { account: l.account, user: l.user_id, [key]: value } }); }
     catch (e) { input.value = shown(); throw e; }
     l[col] = value; l[srcCol] = value == null ? null : 'manual';
     input.title = tip(); input.classList.remove('auto');
-    toast(`${nm(l.nickname, l.handle)} さんの${{ follow: 'フォロー', heart: 'ハートミー', member: 'メンバーLv', gifter: 'ギフターLv' }[k]}を保存しました`);
+    toast(`${nm(l.nickname, l.handle)} さんの${{ follow: 'フォロー', heart: 'ハートミー' }[k]}を保存しました`);
   });
   return input;
 }
@@ -1009,19 +1013,19 @@ function listenerInfoCard(account, user, p, levels) {
       row: el('tr', {}, el('th', {}, label), el('td', {}, date), el('td', {}, '今日で ', days, ' 日'),
         el('td', { class: 'small muted' }, src ? SRC_NAME[src] : help)) };
   };
+  // レベルは見るだけ（配信中に名前の横のバッジから自動で入る）
   const levelRow = (label, key) => {
-    const input = el('input', { type: 'number', min: 1, max: 1000, step: 1, style: 'width:90px', value: p[key + '_level'] ?? '' });
-    const at = p[key + '_level_at'], src = p[key + '_level_src'];
-    return { label, key: key + 'Level', changed: () => input.value !== String(p[key + '_level'] ?? ''), get: () => (input.value === '' ? null : Number(input.value)),
-      row: el('tr', {}, el('th', {}, label), el('td', {}, 'Lv ', input), el('td', { class: 'small' }, at ? '最後に確かめた日：' + dateTime(at) : ''),
-        el('td', { class: 'small muted' }, src ? SRC_NAME[src] : '配信中に名前の横のバッジから自動で入ります')) };
+    const lv = p[key + '_level'], at = p[key + '_level_at'];
+    return { row: el('tr', {}, el('th', {}, label), el('td', {}, lv ? el('b', {}, 'Lv ' + lv) : el('span', { class: 'muted' }, 'まだ分かっていません')),
+      el('td', { class: 'small' }, lv && at ? `${md(at)}に確認` : ''),
+      el('td', { class: 'small muted' }, p[key + '_level_src'] === 'manual' ? '前の版で手で入力' : '配信中に名前の横のバッジから自動で入ります')) };
   };
   const follow = dateRow('フォローした日', 'follow', '配信中にフォローされると自動で入ります');
   const heart = dateRow('ハートミーした日', 'heart', '配信中にハートミーが届くと自動で入ります');
   const member = levelRow('メンバーレベル', 'member'), gifter = levelRow('ギフターレベル', 'gifter');
   const save = guard(async () => {
     const body = { account, user };   // 変えた項目だけ送る（変えていない自動の値を「手で入力」にしない）
-    for (const r of [follow, heart, member, gifter]) if (r.changed()) body[r.key] = r.get();
+    for (const r of [follow, heart]) if (r.changed()) body[r.key] = r.get();
     if (Object.keys(body).length === 2) { toast('変更はありません'); return; }
     await api('/api/listeners/info', { method: 'POST', body });
     toast('リスナー情報を保存しました'); renderListener(account, user);
@@ -1029,7 +1033,7 @@ function listenerInfoCard(account, user, p, levels) {
   const kindName = { member: 'メンバー', gifter: 'ギフター' };
   return el('div', { class: 'card' },
     el('div', { class: 'row' }, el('h2', { class: 'grow', style: 'margin:0' }, 'リスナー情報'), p.follow_status != null ? el('span', { class: 'tag' }, FOLLOW_STATUS[p.follow_status] ?? '') : null),
-    hint('記録より前のことは手で入れます。日付か日数のどちらかを入れれば、もう一方は自動で入ります。', 'listeners'),
+    hint('フォロー・ハートミーした日は、記録より前のことを手で入れられます。レベルは配信中に自動で入ります。', 'listeners'),
     el('table', { class: 'infoTable' }, [follow, heart, member, gifter].map(r => r.row)),
     el('div', { class: 'row', style: 'margin-top:8px' }, el('button', { class: 'btn primary', onclick: save }, '保存')),
     levels.length ? el('details', { style: 'margin-top:10px' }, el('summary', { class: 'small' }, `レベルの記録（${levels.length}件）`),

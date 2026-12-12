@@ -206,11 +206,8 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
     if (p === '/api/listeners/info' && m === 'POST') {
       const b = await body(req), info = {};
       const date = v => { if (v == null || v === '') return null; const n = Number(v); if (!Number.isFinite(n) || n < Date.UTC(2016, 0, 1) || n > Date.now() + 86400000) throw new HttpError(400, '日付が正しくありません'); return Math.floor(n); };
-      const level = v => { if (v == null || v === '') return null; const n = Number(v); if (!Number.isInteger(n) || n < 1 || n > 1000) throw new HttpError(400, 'レベルは1〜1000の数で入れてください'); return n; };
       if ('followSince' in b) info.followSince = date(b.followSince);
       if ('heartSince' in b) info.heartSince = date(b.heartSince);
-      if ('memberLevel' in b) info.memberLevel = level(b.memberLevel);
-      if ('gifterLevel' in b) info.gifterLevel = level(b.gifterLevel);
       if (!store.setListenerInfo(String(b.account ?? ''), String(b.user ?? ''), info)) throw new HttpError(404, 'リスナーが見つかりません');
       return json(res, { ok: true, profile: store.listenerDetail(String(b.account ?? ''), String(b.user ?? ''))?.profile });
     }

@@ -220,7 +220,7 @@ export class Store {
     return true;
   }
 
-  /** 手で入れたリスナー情報。日付は ms（null で消す）、レベルは数（null で消す）。渡さなかった項目は変えない */
+  /** 手で入れたリスナー情報（フォロー・ハートミーした日）。日付は ms（null で消す）。渡さなかった項目は変えない。レベルは配信の記録から自動で入るだけ */
   setListenerInfo(account, userId, info = {}) {
     if (!this.sql('SELECT 1 FROM listeners WHERE account=? AND user_id=?').get(account, userId)) return false;
     for (const k of ['follow', 'heart']) {
@@ -228,7 +228,6 @@ export class Store {
       const v = info[k + 'Since'];
       this.sql(`UPDATE listeners SET ${k}_since=?, ${k}_src=? WHERE account=? AND user_id=?`).run(v ?? null, v == null ? null : 'manual', account, userId);
     }
-    for (const k of ['member', 'gifter']) if (k + 'Level' in info) this.setLevel(account, userId, k, info[k + 'Level'], 'manual');
     return true;
   }
 

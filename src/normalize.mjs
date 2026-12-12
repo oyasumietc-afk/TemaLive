@@ -33,7 +33,8 @@ function emotesOf(list) {
     const url = (Array.isArray(img?.urlList) && img.urlList[0]) || (Array.isArray(img?.url) && img.url[0]) || null;
     const emoteId = id(m?.emoteId);
     if (!emoteId) return null;
-    return { id: emoteId, scene: EMOTE_SCENES[m.emoteScene] ?? 'other', image: typeof url === 'string' && /^https:\/\//.test(url) ? url.slice(0, 1000) : null };
+    // 知らない種類は番号を残す（あとで見分けるため）
+    return { id: emoteId, scene: EMOTE_SCENES[m.emoteScene] ?? (Number.isInteger(m.emoteScene) ? 'other:' + m.emoteScene : 'other'), image: typeof url === 'string' && /^https:\/\//.test(url) ? url.slice(0, 1000) : null };
   }).filter(Boolean);
 }
 
