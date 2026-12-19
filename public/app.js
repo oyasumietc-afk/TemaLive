@@ -1182,15 +1182,17 @@ function paintDecoRank(b) {
 }
 function refreshDecoRankButtons() { for (const b of document.querySelectorAll('.decoRankBtn')) paintDecoRank(b); }
 function decoCard({ onUrl, onPreview } = {}) {
-  const o = { design: 'tree', color: 'green', spin: '1', goal: 100, max: 60, size: 1, pixel: true, fx: true, top: true, pile: true, label: 'none', only: '' };
+  const defMax = d => d === 'tree' ? 25 : 60;   // デザインごとの「飾る最大の個数」の最初の値（オーバーレイと同じ）
+  const o = { design: 'tree', color: 'green', spin: '1', goal: 100, max: 25, size: 1, pixel: true, fx: true, top: true, pile: true, label: 'none', only: '' };
   const url = el('span', { class: 'code' });
+  const maxIn = el('input', { type: 'number', min: 10, max: 200, value: o.max, style: 'width:90px', oninput: e => { o.max = Number(e.target.value) || defMax(o.design); update(); } });
   const only = el('input', { type: 'text', placeholder: '空欄ですべてのギフト', style: 'width:220px', oninput: e => { o.only = e.target.value; update(); } });
   function update() {
     const p = new URLSearchParams({ design: o.design });
     if (o.design === 'tree' && o.color !== 'green') p.set('color', o.color);
     if (['tree', 'cake'].includes(o.design) && o.spin !== '1') p.set('spin', o.spin);
     if (o.design === 'cake' && o.goal !== 100) p.set('goal', o.goal);
-    if (o.max !== 60) p.set('max', o.max);
+    if (o.max !== defMax(o.design)) p.set('max', o.max);
     if (o.size !== 1) p.set('size', o.size);
     if (!o.pixel) p.set('pixel', '0');
     if (!o.fx) p.set('fx', '0');
@@ -1206,11 +1208,15 @@ function decoCard({ onUrl, onPreview } = {}) {
   return el('div', { class: 'card' }, el('h2', {}, '🎄 季節の演出（ギフトを飾る）'),
     hint('ギフトがドット絵の飾りになって季節のオブジェに飾られます（おすすめ 600×800）。', 'effects'),
     el('div', { class: 'row', style: 'margin:8px 0;flex-wrap:wrap' },
-      field('デザイン', select({ tree: '🎄 クリスマスツリー', newyear: '🎍 お正月（熊手）', valentine: '🍫 バレンタイン（チョコの箱）', sakura: '🌸 桜', tanabata: '🎋 七夕（笹）', halloween: '🎃 ハロウィン（かぼちゃのバケツ）', cake: '🎂 誕生日ケーキ' }, o.design, e => { o.design = e.target.value; update(); })),
+      field('デザイン', select({ tree: '🎄 クリスマスツリー', newyear: '🎍 お正月（熊手）', valentine: '🍫 バレンタイン（チョコの箱）', sakura: '🌸 桜', tanabata: '🎋 七夕（笹）', halloween: '🎃 ハロウィン（かぼちゃのバケツ）', cake: '🎂 誕生日ケーキ' }, o.design, e => {
+        // 個数を変えていなければ、デザインの最初の値に合わせる
+        if (o.max === defMax(o.design)) { o.max = defMax(e.target.value); maxIn.value = o.max; }
+        o.design = e.target.value; update();
+      })),
       field('ツリーの色', select({ green: 'みどり', dark: 'こい緑', snow: '雪化粧' }, o.color, e => { o.color = e.target.value; update(); })),
       field('回転（ツリー・ケーキ）', select({ 0: '止める', 1: 'ゆっくり', 2: 'ふつう' }, o.spin, e => { o.spin = e.target.value; update(); })),
       field('ロウソクが全部つくギフト数（ケーキ）', el('input', { type: 'number', min: 5, max: 100000, value: o.goal, style: 'width:90px', oninput: e => { o.goal = Number(e.target.value) || 100; update(); } })),
-      field('飾る最大の個数', el('input', { type: 'number', min: 10, max: 200, value: o.max, style: 'width:90px', oninput: e => { o.max = Number(e.target.value) || 60; update(); } }), '超えると、古くて安い飾りから入れ替わります（高いギフトほど長く残ります）'),
+      field('飾る最大の個数', maxIn, '超えると、古くて安い飾りから入れ替わります（高いギフトほど長く残ります）。最初の値はツリー25・ほかは60'),
       field('入れ替わった飾り', yesNo('pile', '下に落ちて積もる（画面いっぱいまで）', 'その場で消える')),
       field('飾りの大きさ', select({ '0.7': '小さめ', '1': 'ふつう', '1.4': '大きめ' }, '1', e => { o.size = Number(e.target.value); update(); })),
       field('ギフトの絵', yesNo('pixel', 'ドット絵風にする', 'そのまま')),

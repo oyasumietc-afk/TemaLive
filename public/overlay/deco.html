@@ -18,7 +18,7 @@
 // &color=green|dark|snow（ツリーの色）&spin=0|1|2（回転：止める・ゆっくり・ふつう。ツリーとケーキ）
 // &goal=100（ケーキ：このギフト数でロウソク9本すべてに火がつき、お祝いの花火が上がる）
 // &pilemax=160（ツリーで木の下に積もる最大の個数。無ければ雪の広さから決める）
-// &max=60（飾る最大の個数。超えたら「古くて安い」飾りから入れ替わる）&size=1（飾りの大きさの倍率）
+// &max=60（飾る最大の個数。超えたら「古くて安い」飾りから入れ替わる。ツリーは指定が無ければ25）&size=1（飾りの大きさの倍率。ツリーはもとが少し大きめ）
 // &pile=0（入れ替わった飾りを下に積もらせず、その場で消す。既定は画面いっぱいまで積もる）
 // &rank=1（飾りランキングを最初から出しておく。ふだんはアプリのスイッチで出し入れする）&rankn=5（ランキングに出す人数）
 // &pixel=0（ギフト画像をドット風にしない）&fx=0（雪・花びらなどを舞わせない）&top=0（いちばん高いギフトをてっぺんに飾らない）
@@ -28,8 +28,9 @@ const DESIGN_NAMES = ['tree', 'cake', 'newyear', 'valentine', 'sakura', 'hallowe
 const DESIGN = DESIGN_NAMES.includes(q.get('design')) ? q.get('design') : 'tree';
 const COLOR = ['green', 'dark', 'snow'].includes(q.get('color')) ? q.get('color') : 'green';
 const SPIN = [0, 0.1, 0.25][Number(q.get('spin') ?? 1)] ?? 0.1;   // 1秒あたりの回転（ラジアン）。ゆっくり＝約1分で1周
-const MAX = Math.min(200, Math.max(10, Number(q.get('max')) || 60));
-const SIZE = Math.min(3, Math.max(0.4, Number(q.get('size')) || 1));
+// ツリーは、一つずつ見分けられるように少なめ・少し大きめにする
+const MAX = Math.min(200, Math.max(10, Number(q.get('max')) || (DESIGN === 'tree' ? 25 : 60)));
+const SIZE = Math.min(3, Math.max(0.4, Number(q.get('size')) || 1)) * (DESIGN === 'tree' ? 1.15 : 1);
 const GOAL = Math.min(100000, Math.max(5, Number(q.get('goal')) || 100));
 const PIXEL = q.get('pixel') !== '0';
 const FX = q.get('fx') !== '0';
