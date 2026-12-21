@@ -157,16 +157,22 @@ const DESIGNS = {};
   Object.assign(DESIGNS.tree, {
     // 地面（雪）の円盤の真ん中を原点に、横 x・高さ Y・手前 z の3次元で考える。画面へは真上から TILT だけ傾けて写す
     layout() {
-      const need = (STAR.length - 1) * G.k + (TOP ? bestDots() + 4 : 3);
-      G.cx = GW / 2; G.Rg = GW * 0.47;
-      G.Y0 = GH - 2 - G.Rg * TS;                       // 地面の真ん中が来る画面の高さ
-      G.Yt = (G.Y0 - need) / TC; G.Yb = G.Yt * 0.14;   // てっぺんと、葉のいちばん下の高さ
-      G.h = G.Yt - G.Yb; G.R = Math.min(GW * 0.4, G.h * 0.42); G.tw = Math.max(2, G.R * 0.13);
+      // 木の太さ R を先に決め、高さ・雪の円はすべて R に比べた大きさにする（画面の縦横の比が変わっても、木と雪の円の割合は同じ）
+      // いちばん高いギフトは星の真ん中に入れるので、星の上の余白は少しだけ
+      const need = (STAR.length - 1) * G.k + 3;
+      const HK = 1 / 0.42, BK = 0.16, RG = 1.45;      // 葉の高さ＝R×2.4、葉の下の幹の高さ＝葉の高さ×0.16、雪の円の半径＝R×1.45
+      const byH = (GH - 4 - need) / (HK * (1 + BK) * TC + RG * TS);
+      G.R = Math.max(4, Math.min(GW * 0.33, byH));
+      G.h = G.R * HK; G.Yb = G.h * BK; G.Yt = G.Yb + G.h; G.Rg = G.R * RG; G.tw = Math.max(2, G.R * 0.13);
+      G.cx = GW / 2; G.Y0 = GH - 2 - G.Rg * TS;        // 地面の真ん中が来る画面の高さ
       G.top = G.Y0 - G.Yt * TC;
     },
     radius: Y => Y > G.Yt || Y < G.Yb ? 0 : width((G.Yt - Y) / G.h),
+    // いちばん高いギフト：星の真ん中（星の先が見えるくらいの大きさ）。星に付いているので揺らさない
+    best() { return { x: G.cx, y: G.top - 1 - 3.5 * G.k, still: true }; },
+    bestDots: () => Math.max(5, Math.round(6.5 * G.k)),
     pos(s, rot) {
-      const ph = s.a + rot, Y = G.Yt - s.t * G.h, r = width(s.t) * 0.92, x = r * Math.sin(ph), z = r * Math.cos(ph);
+      const ph = s.a + rot, Y = G.Yt - s.t * G.h, r = width(s.t) + 0.5, x = r * Math.sin(ph), z = r * Math.cos(ph);   // 葉の表面に付いている
       return { x: G.cx + x, y: G.Y0 - Y * TC + z * TS, depth: Math.cos(ph), w: { x, y: Y, z, ph } };
     },
     draw(now, rot) {
@@ -212,6 +218,7 @@ const DESIGNS = {};
         const X = r * Math.sin(ph), Y = Yt - t * h, Z = r * Math.cos(ph);
         P3(X, Y, Z, col, 0.8); if (on && G.R > 30) { P3(X + 1, Y, Z, col, 0.8); P3(X, Y - 1, Z, col, 0.8); P3(X + 1, Y - 1, Z, col, 0.8); }
       }
+      g3Ornaments(now);      // 木に飾ったギフト（奥行きを見ながら描くので、横へ回ると少しずつ葉に隠れていく）
       g3Frame(now);          // 地面に落ちたギフト（奥行きを見ながら、同じ下書きに描く）
       drawStar(cx, G.top - 1, now, G.k);
     },
@@ -496,9 +503,11 @@ const D = DESIGNS[DESIGN];
 // 地面の雪の外へは出ない（雪の縁に低い柵があるものとみる）。
 // 積もる最大の個数：&pilemax で決める。無ければ、ツリーは雪の広さから（ひと並べ半ほど）、ほかは画面いっぱいになるくらい
 let G3_MAX = 160;
+const g3Dots = () => Math.max(4, Math.round(baseDots() * 0.85));
 function g3Cap() {
   if (Number(q.get('pilemax'))) return Math.min(1000, Math.max(20, Number(q.get('pilemax'))));
-  if (V3) return Math.max(30, Math.round(Math.PI * G.Rg * G.Rg / (baseDots() ** 2) * 1.2));
+  // ツリー：雪の円のうち木の外側に、1段だけ並べられる数（重ねて積まない）
+  if (V3) { const r = g3Dots() * 0.42; return Math.max(8, Math.floor(0.7 * (G.Rg * G.Rg - G.R * G.R) / (r * r))); }
   const f = g3.floor; let area = 0;
   for (let x = 0; x < GW; x++) area += f && x >= f.x0 && x <= f.x1 ? Math.max(0, GH - f.top) : GH;
   return Math.max(10, Math.floor(area * 0.8 / (baseDots() ** 2 * 1.1)));   // ギフトの平均の大きさを基本の約1.3倍とみる
@@ -512,8 +521,9 @@ const g3Grav = () => V3 ? 9.8 * G.Yt / 1.8 : 9.8 * GH / 2.5;   // 木の高さ�
 // 平面（ツリー以外）のときの位置：x は画面の横（ドット）、y は画面の下からの高さ、z はいつも0
 const g3Proj = b => V3 ? [G.cx + b.x, G.Y0 - b.y * TC + b.z * TS, b.z * TC + b.y * TS] : [b.x, GH - b.y, 0];
 function g3Add(o, now, animate) {
-  const r = o.dots * 0.42, s = slots[o.slot], pos = D.pos(s, rot, now), p = pos.w;
-  const b = { item: o.item, n: o.n, color: o.color, dots: o.dots, r, sleep: false, still: 0, ang: 0, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, contact: false };
+  // ツリーの下に落ちたものは、値段にかかわらず同じ少し小さめの大きさにする（狭い雪の上にきれいに並ぶように）
+  const dots = V3 ? g3Dots() : o.dots, r = dots * 0.42, s = slots[o.slot], pos = D.pos(s, rot, now), p = pos.w;
+  const b = { item: o.item, n: o.n, color: o.color, dots, r, sleep: false, still: 0, ang: 0, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, contact: false };
   if (!V3) {
     // 平面：飾りのあった所から、少し横向きの勢いで落ちる。読み直しの分は、あとで下から並べる
     if (reloading) b.unplaced = true;
@@ -690,6 +700,14 @@ function g3Settle() {
     });
   }
   for (; k < 600; k++) { g3Step(); if (k > 30 && g3.bodies.every(b => b.sleep)) break; }
+  // ツリー：重なって止まったものの数だけ値打ちの低いものを消し、落ち着かせ直す（読み直したときに1段にそろえる）
+  for (let round = 0; V3 && round < 6; round++) {
+    const over = g3.bodies.filter(b => b.y > b.r * 1.9).length;
+    if (!over) break;
+    for (let i = 0; i < over; i++) g3RemoveLowest(0, false);
+    for (const b of g3.bodies) g3Wake(b);
+    for (let j = 0; j < 300; j++, k++) { g3Step(); if (j > 30 && g3.bodies.every(b => b.sleep)) break; }
+  }
   g3.stats.settleMs = performance.now() - t0; g3.stats.settleSteps = k;
 }
 // ギフトの絵の画素（ドット単位）
@@ -724,6 +742,17 @@ function g3Draw(b, scale) {
     }
   }
 }
+// 木に飾ったギフト：葉の表面に付いた玉として、1ドットずつ奥行きを比べて描く（金のフックも）
+function g3Ornaments(now) {
+  for (const o of placed) {
+    if (!o || o.dying || now - o.born < 800) continue;   // 飛んでくる途中は、上に重ねて描く
+    const w = D.pos(slots[o.slot], rot, now).w;
+    const b = { x: w.x, y: w.y, z: w.z, r: o.dots * 0.42, dots: o.dots, item: o.item, color: o.color, ang: 0 };
+    g3Draw(b, 1);
+    const [sx, sy, dc] = g3Proj(b);
+    put3(sx, sy - o.dots / 2 - 0.5, GOLD, dc + b.r * 0.6);
+  }
+}
 function g3Frame(now) {
   const t0 = performance.now(), dt = g3.last ? Math.min(100, now - g3.last) : 0; g3.last = now;
   g3.acc += dt; let k = 0;
@@ -731,6 +760,19 @@ function g3Frame(now) {
   if (k === 3) g3.acc = 0;   // 追いつけないときは遅れを捨てる
   // 画面の上まで埋まったら（止まったものが上にはみ出したら）、値打ちの低いものを消す
   if (++g3.frame % 30 === 0 && g3.bodies.some(b => (b.sleep || b.vy > -0.5) && g3Proj(b)[1] - b.r < 0)) g3RemoveLowest(now, true);
+  // ツリー：ほかのギフトの上に乗って止まったもの（重なって木が埋もれていく）があれば、
+  // 雪の上がまだ空いていれば外へ転がして空いた所へ動かし、いっぱいなら値打ちのいちばん低いものを消す
+  else if (V3 && g3.frame % 20 === 0) {
+    const up = g3.bodies.find(b => b.sleep && b.y > b.r * 1.9);
+    if (up) {
+      if (g3.bodies.length >= G3_MAX * 0.85 || (up.pushed = (up.pushed || 0) + 1) > 4) g3RemoveLowest(now, true);
+      else {
+        const d = Math.hypot(up.x, up.z) || 1, a = hash(up.n, up.pushed) * 1.2 - 0.6, c = Math.cos(a), s2 = Math.sin(a);
+        const ux = up.x / d * c - up.z / d * s2, uz = up.z / d * c + up.x / d * s2;
+        g3Wake(up); up.vx = ux * 0.7; up.vz = uz * 0.7; up.vy = 0.3;
+      }
+    }
+  }
   const t1 = performance.now();
   let awake = 0;
   for (const b of g3.bodies) { g3Draw(b, 1); if (!b.sleep) awake++; }
@@ -878,11 +920,14 @@ function drawOrnament(o, rot, now) {
     const e = ease(p), sx = GW / 2 + o.from * GW * 0.55, sy = GH + 10;
     x = sx + (tx - sx) * e; y = sy + (ty - sy) * e - Math.sin(e * Math.PI) * GH * 0.25;
     scale *= 1 + 0.6 * (1 - e); alpha = 1;
+    if (V3 && pos.depth < 0.2) alpha = 1 - e * Math.min(1, (0.2 - pos.depth) * 1.6);   // ツリーの裏側へ飛んでいくものは、着くまでに薄くなって木の向こうへ入る
   }
   if (o.dying) { const d = (now - o.dying) / 500; if (d >= 1) return false; alpha *= 1 - d; y += d * 6; }
   const dots = Math.max(3, Math.round(o.dots * scale)), size = dots * P;
   const px = Math.round(x - dots / 2) * P, py = Math.round(y - dots / 2) * P;
   ctx.globalAlpha = alpha;
+  const inBuf = V3 && p >= 1 && !o.dying;   // ツリー：木に付いた飾りは、木と一緒に下書きへ描いてある（ここでは着いたときのきらきらだけ）
+  if (inBuf) {} else {
   if (p >= 1 && D.hook === 'hook') { ctx.fillStyle = '#ffd34d'; ctx.fillRect(px + Math.floor(dots / 2) * P, py - P, P, P); }
   if (p >= 1 && hangLen) { ctx.fillStyle = 'rgba(255,255,255,0.85)'; const ay = Math.round(pos.y) * P; ctx.fillRect(Math.round(pos.x) * P + (P >> 2), ay, Math.max(1, P >> 1), py - ay); }
   const spr = sprite(o.item.icon, Math.max(4, o.dots));
@@ -890,6 +935,7 @@ function drawOrnament(o, rot, now) {
   else {         // 画像が無いときは色の玉
     ctx.fillStyle = o.color; ctx.beginPath(); ctx.arc(px + size / 2, py + size / 2, size / 2, 0, Math.PI * 2); ctx.fill();
     ctx.fillStyle = 'rgba(255,255,255,0.7)'; ctx.fillRect(px + size * 0.25, py + size * 0.25, P, P);
+  }
   }
   // 着いた瞬間のきらきら
   const since = now - o.born - 800;
@@ -902,9 +948,9 @@ function drawOrnament(o, rot, now) {
 }
 function drawBest(now) {
   if (!best) return;
-  const dots = bestDots(), spr = sprite(best.icon, dots);
+  const dots = D.bestDots?.() ?? bestDots(), spr = sprite(best.icon, dots);
   if (!spr) return;
-  const size = dots * P, at = D.best(), bob = Math.round(Math.sin(now / 700));
+  const size = dots * P, at = D.best(), bob = at.still ? 0 : Math.round(Math.sin(now / 700));
   const k = Math.min(1, (now - bestChanged) / 600), pop = bestChanged ? 1 + 0.5 * (1 - ease(k)) : 1;
   const cx = at.x * P, cy = (at.y + bob) * P;
   const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, size);
