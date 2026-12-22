@@ -158,8 +158,7 @@ const DESIGNS = {};
     // 地面（雪）の円盤の真ん中を原点に、横 x・高さ Y・手前 z の3次元で考える。画面へは真上から TILT だけ傾けて写す
     layout() {
       // 木の太さ R を先に決め、高さ・雪の円はすべて R に比べた大きさにする（画面の縦横の比が変わっても、木と雪の円の割合は同じ）
-      // いちばん高いギフトは星の真ん中に入れるので、星の上の余白は少しだけ
-      const need = (STAR.length - 1) * G.k + 3;
+      const need = (STAR.length - 1) * G.k + (TOP ? bestDots() + 4 : 3);   // 星と、その上のいちばん高いギフトが入る余白
       const HK = 1 / 0.42, BK = 0.16, RG = 1.45;      // 葉の高さ＝R×2.4、葉の下の幹の高さ＝葉の高さ×0.16、雪の円の半径＝R×1.45
       const byH = (GH - 4 - need) / (HK * (1 + BK) * TC + RG * TS);
       G.R = Math.max(4, Math.min(GW * 0.33, byH));
@@ -168,9 +167,6 @@ const DESIGNS = {};
       G.top = G.Y0 - G.Yt * TC;
     },
     radius: Y => Y > G.Yt || Y < G.Yb ? 0 : width((G.Yt - Y) / G.h),
-    // いちばん高いギフト：星の真ん中（星の先が見えるくらいの大きさ）。星に付いているので揺らさない
-    best() { return { x: G.cx, y: G.top - 1 - 3.5 * G.k, still: true }; },
-    bestDots: () => Math.max(5, Math.round(6.5 * G.k)),
     pos(s, rot) {
       const ph = s.a + rot, Y = G.Yt - s.t * G.h, r = width(s.t) + 0.5, x = r * Math.sin(ph), z = r * Math.cos(ph);   // 葉の表面に付いている
       return { x: G.cx + x, y: G.Y0 - Y * TC + z * TS, depth: Math.cos(ph), w: { x, y: Y, z, ph } };
@@ -948,9 +944,9 @@ function drawOrnament(o, rot, now) {
 }
 function drawBest(now) {
   if (!best) return;
-  const dots = D.bestDots?.() ?? bestDots(), spr = sprite(best.icon, dots);
+  const dots = bestDots(), spr = sprite(best.icon, dots);
   if (!spr) return;
-  const size = dots * P, at = D.best(), bob = at.still ? 0 : Math.round(Math.sin(now / 700));
+  const size = dots * P, at = D.best(), bob = Math.round(Math.sin(now / 700));
   const k = Math.min(1, (now - bestChanged) / 600), pop = bestChanged ? 1 + 0.5 * (1 - ease(k)) : 1;
   const cx = at.x * P, cy = (at.y + bob) * P;
   const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, size);
