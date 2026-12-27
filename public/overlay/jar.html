@@ -208,11 +208,7 @@ function shake(coins) {
 }
 
 // ---------- 追加と削除 ----------
-function accepts(item) {
-  if (!ONLY.length) return true;
-  const keys = [item.giftName, item.giftLabel, item.giftId].map(v => String(v ?? '').toLowerCase()).filter(Boolean);
-  return ONLY.some(k => keys.includes(k));
-}
+const accepts = item => giftAccepts(ONLY, item);
 function enqueue(item, n) {
   if (!accepts(item)) return;
   total.count += n; total.coins += (item.unitCoins || 0) * n;

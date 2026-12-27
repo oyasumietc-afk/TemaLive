@@ -61,7 +61,11 @@ function giftPicker(input, { onPick } = {}) {
   const sel = el('select', { style: 'max-width:260px' }, el('option', { value: '' }, 'ギフトの一覧から追加…'));
   Promise.all([api('/api/gifts'), api('/api/gifts?unseen=1')]).then(([list, unseen]) => {
     if (!list.length && !unseen.length) { sel.replaceChildren(el('option', { value: '' }, '（まだギフトの記録がありません）')); return; }
-    const opt = g => el('option', { value: /^不明なギフト/.test(g.name ?? '') ? g.label || g.id : g.label || g.name || g.id }, `${g.label ? `${g.label}・${g.name}` : g.name || '（名前なし）'}（${fmt(g.coins)}コイン・ID ${g.id}）${g.excluded ? '・集計外' : ''}`);
+    // 同じ名前で値段の違うギフトがあるときは、IDで指定する（名前だと両方に当たるため）
+    const names = new Map();
+    for (const g of [...list, ...unseen]) for (const n of new Set([g.name, g.label].filter(Boolean).map(x => x.toLowerCase()))) names.set(n, (names.get(n) ?? 0) + 1);
+    const shared = g => names.get((g.label || g.name || '').toLowerCase()) > 1;
+    const opt = g => el('option', { value: shared(g) ? g.id : /^不明なギフト/.test(g.name ?? '') ? g.label || g.id : g.label || g.name || g.id }, `${g.label ? `${g.label}・${g.name}` : g.name || '（名前なし）'}（${fmt(g.coins)}コイン・ID ${g.id}）${g.excluded ? '・集計外' : ''}`);
     if (list.length) sel.append(el('optgroup', { label: '届いたことのあるギフト' }, list.map(opt)));
     if (unseen.length) sel.append(el('optgroup', { label: 'まだ届いていないギフト（コインの少ない順）' }, unseen.map(opt)));
   }).catch(() => {});
@@ -113,13 +117,30 @@ function changeTags(changes) {
 const STATE_NAME = { idle: '未接続', connecting: '接続中…', live: '配信に接続中', reconnecting: '再接続中', error: 'エラー' };
 const OBS_NAME = { disconnected: '未接続', connecting: '接続中…', connected: '接続済み', error: 'エラー' };
 
-async function load() {
-  const d = await api('/api/state');
+function takeState(d) {
   Object.assign(S, { status: d.status, settings: d.settings, counters: d.counters, recent: d.recent, goals: d.goals, triggers: d.triggers, obs: d.obs, logs: d.logs, meta: d.meta, port: d.port, dataDir: d.dataDir, queue: d.status.queue, ranking: d.ranking, decoRank: !!d.decoRank, clips: d.clips ?? null, version: d.version });
+}
+async function load() {
+  takeState(await api('/api/state'));
   renderNav(); render(); renderClipReview();
   api('/api/update').then(u => { S.update = u; renderUpdate(); }).catch(() => {});
 }
 
+// 通信が切れて戻ったとき：切れていた間の変化を読み直す。編集中の画面には手を付けない
+async function resync() {
+  const d = await api('/api/state');
+  if (d.version !== S.version) return location.reload();   // アプリが新しい版に入れ替わった
+  const switched = d.settings.account !== S.settings.account;
+  takeState(d);
+  renderNav(); renderClipReview(); refreshDecoRankButtons();
+  if (switched) { goalEditor = null; triggerEditor = null; if (['goals', 'triggers'].includes(S.tab)) render(); }
+  if (S.tab === 'live') { renderConn(); renderStats(); renderFeed(); renderLiveGoals(); renderLiveRanking(); renderLogs(); renderRecorder(); }
+  else if (S.tab === 'goals' && !goalEditor) renderGoals();
+  else if (S.tab === 'triggers' && !triggerEditor) renderTriggers();
+  else if (S.tab === 'settings') refreshObsCard();
+}
+
+let lost = false;
 function connectEvents() {
   window.liveEvents('dashboard', m => {
     switch (m.kind) {
@@ -144,9 +165,9 @@ function connectEvents() {
         S.settings = m.settings; S.goals = m.goals; S.triggers = m.triggers; goalEditor = null; triggerEditor = null;
         if (['goals', 'triggers', 'live'].includes(S.tab)) render();
         break;
-      case 'hello': break;
+      case 'hello': if (lost) { lost = false; resync().catch(() => { lost = true; }); } break;
     }
-  }, () => { $('#navTiktok').textContent = '再接続中…'; });
+  }, () => { lost = true; $('#navTiktok').textContent = '再接続中…'; });
 }
 
 function renderNav() {
@@ -180,7 +201,10 @@ document.querySelectorAll('#nav button[data-tab]').forEach(b => b.addEventListen
   S.tab = b.dataset.tab; goalEditor = null; triggerEditor = null; render();
 }));
 
+// 画面を切り替えるたびに増やす番号。読み込みを待つ間に別の画面へ移っていたら、あとから上書きしない
+let viewNo = 0;
 function render() {
+  viewNo++;
   main.replaceChildren();
   main.scrollTop = 0;
   ({ live: renderLive, goals: renderGoals, triggers: renderTriggers, effects: renderEffects, media: renderMedia, history: renderHistory, listeners: renderListeners, settings: renderSettings, manual: () => renderManual() })[S.tab]();
@@ -223,6 +247,7 @@ function manualBody(lines) {
 }
 let manualQ = '';
 function renderManual(focus) {
+  viewNo++;
   main.replaceChildren();
   const search = el('input', { type: 'search', placeholder: '説明書の中を探す（例：録画、初見、OBS）', value: manualQ, style: 'width:100%' });
   const toc = el('div', { class: 'manualToc' });
@@ -785,10 +810,11 @@ function triggerEditorCard() {
 // 素材ファイル
 // =====================================================================
 async function renderMedia() {
+  viewNo++;
   const alertsUrl = origin() + '/overlay/alerts';
   const fileInput = el('input', { type: 'file', multiple: true, accept: 'audio/*,video/mp4,video/webm,image/gif,image/png,image/webp,image/jpeg', style: 'display:none', onchange: guard(async e => {
     for (const f of e.target.files) { toast(`アップロード中：${f.name}`); await api('/api/media?name=' + encodeURIComponent(f.name), { method: 'POST', raw: f }); }
-    toast('追加しました'); renderMedia();
+    toast('追加しました'); if (S.tab === 'media') renderMedia();
   }) });
   const list = el('div');
   main.replaceChildren(pageTitle('素材ファイル', 'media'),
@@ -815,6 +841,7 @@ async function renderMedia() {
 let historyMode = 'live';
 let historyAccount = '';
 async function renderHistory() {
+  viewNo++;
   main.replaceChildren(pageTitle('配信履歴', 'history'));
   const box = el('div', { class: 'card' });
   const accSel = el('select', { onchange: e => { historyAccount = e.target.value; renderHistory(); } }, el('option', { value: '' }, 'すべてのアカウント'));
@@ -859,7 +886,8 @@ function barChart(rows, key, color, { start, minutes } = {}) {
 }
 
 async function renderSession(id, eventType = '') {
-  const d = await api('/api/sessions/' + id);
+  const no = ++viewNo, d = await api('/api/sessions/' + id);
+  if (no !== viewNo) return;
   const s = d.session, t = d.totals;
   const events = el('div');
   const loadEvents = async type => {
@@ -937,7 +965,8 @@ function sessionListenersCard(id, s) {
 // =====================================================================
 const LQ = { account: null, q: '', sort: 'coins' };
 async function renderListeners() {
-  const { accounts } = await api('/api/accounts');
+  const no = ++viewNo, { accounts } = await api('/api/accounts');
+  if (no !== viewNo) return;
   if (LQ.account == null) LQ.account = accounts[0]?.account ?? '';
   const box = el('div', { class: 'card' });
   const search = el('input', { type: 'search', placeholder: '名前・@IDで検索', value: LQ.q, style: 'width:240px', oninput: e => { LQ.q = e.target.value; clearTimeout(search.t); search.t = setTimeout(draw, 250); } });
@@ -949,8 +978,11 @@ async function renderListeners() {
       el('span', { class: 'grow' }),
       el('a', { class: 'btn', href: '/api/listeners/csv?account=' + encodeURIComponent(LQ.account), download: '' }, 'CSVで保存')),
     box);
+  let drawNo = 0;
   async function draw() {
+    const mine = ++drawNo;   // 続けて絞り込んだとき、前の結果があとから届いても使わない
     const { listeners } = await api(`/api/listeners?account=${encodeURIComponent(LQ.account)}&q=${encodeURIComponent(LQ.q)}&sort=${LQ.sort}`);
+    if (mine !== drawNo) return;
     if (!listeners.length) { box.replaceChildren(el('div', { class: 'empty' }, LQ.q ? '見つかりませんでした' : 'まだリスナーの記録がありません（配信に接続すると記録されます。テスト送信は含みません）')); return; }
     box.replaceChildren(hint('フォロー・ハートミー（日数）は表の中で直接入れられます。レベルは配信中に自動で入ります。', 'listeners'),
       el('div', { class: 'tableScroll', style: 'max-height:none' }, el('table', { class: 'roster' },
@@ -1049,7 +1081,8 @@ function emoteCard(list) {
 }
 
 async function renderListener(account, user) {
-  const d = await api(`/api/listeners/detail?account=${encodeURIComponent(account)}&user=${encodeURIComponent(user)}`);
+  const no = ++viewNo, d = await api(`/api/listeners/detail?account=${encodeURIComponent(account)}&user=${encodeURIComponent(user)}`);
+  if (no !== viewNo) return;
   const p = d.profile, t = d.totals;
   const note = el('textarea', { rows: 3, style: 'width:100%', placeholder: 'このリスナーについてのメモ（誕生日・好きなもの など）' }, p.note ?? '');
   main.replaceChildren(

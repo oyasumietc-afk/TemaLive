@@ -1,6 +1,7 @@
 // トリガー（条件）とアクション（OBS操作・オーバーレイ再生）
 import { randomUUID } from 'node:crypto';
 import { giftMatches, renderTemplate } from './goals.mjs';
+import { safeMediaName } from './portable.mjs';
 
 export const TRIGGER_EVENTS = {
   gift: 'ギフト', likes: 'いいね（○回ごと）', coins: 'コイン（合計○コインごと）', follow: 'フォロー', share: 'シェア',
@@ -18,6 +19,8 @@ export const ACTION_TYPES = {
 const int = (v, min, max, d) => { const n = Math.floor(Number(v)); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d; };
 const num = (v, min, max, d) => { const n = Number(v); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d; };
 const str = (v, max) => String(v ?? '').slice(0, max);
+// 素材ファイルの名前は、「素材ファイル」に追加するときと同じ決まりで確かめる（追加できた名前は必ず選べるように）
+const mediaFile = v => { try { return v ? safeMediaName(v) : ''; } catch { return ''; } };
 
 export function sanitizeAction(a = {}) {
   const type = ACTION_TYPES[a.type] ? a.type : 'obs_source';
@@ -25,7 +28,7 @@ export function sanitizeAction(a = {}) {
   if (type === 'obs_source') return { ...base, scene: str(a.scene, 200), source: str(a.source, 200), duration: num(a.duration, 0, 3600, 0), restart: a.restart !== false };
   if (type === 'obs_scene') return { ...base, scene: str(a.scene, 200), returnAfter: num(a.returnAfter, 0, 3600, 0) };
   if (type === 'obs_media') return { ...base, source: str(a.source, 200) };
-  if (type === 'overlay_media') return { ...base, file: /^[\w\-. ()　-鿿＀-￯]{1,120}$/.test(a.file ?? '') ? a.file : '', volume: num(a.volume, 0, 1, 1), duration: num(a.duration, 0, 600, 0) };
+  if (type === 'overlay_media') return { ...base, file: mediaFile(a.file), volume: num(a.volume, 0, 1, 1), duration: num(a.duration, 0, 600, 0) };
   if (type === 'overlay_text') return { ...base, template: str(a.template, 200) || '{nickname}さん {gift} ×{count} ありがとう！', duration: num(a.duration, 1, 60, 5) };
   return { ...base, type: 'wait', seconds: num(a.seconds, 0, 600, 1) };
 }
@@ -93,6 +96,7 @@ export class ActionRunner {
   constructor({ obs, broadcast, log, overlayClients = () => 0, maxQueue = 50 }) {
     this.obs = obs; this.broadcast = broadcast; this.log = log; this.overlayClients = overlayClients; this.maxQueue = maxQueue;
     this.queue = []; this.running = false; this.lastFired = new Map(); this.shown = new Map(); this.mediaWaiters = new Map();
+    this.sceneBase = null; this.sceneToken = null;   // 「○秒後に元のシーンへ戻す」の、戻り先と、いま待っている動作
   }
 
   /** トリガーの発動（クールダウンを確認） */
@@ -102,7 +106,7 @@ export class ActionRunner {
       const last = this.lastFired.get(trigger.id) ?? 0;
       if (now - last < trigger.cooldown * 1000) return 0;
     }
-    this.lastFired.set(trigger.id, now);
+    if (!ignoreCooldown) this.lastFired.set(trigger.id, now);   // テスト実行は、本番の「連続発動の制限」に数えない
     const n = trigger.cooldown > 0 && !ignoreCooldown ? 1 : times;
     for (let i = 0; i < n; i++) {
       const job = { trigger, vars };
@@ -144,9 +148,17 @@ export class ActionRunner {
       case 'wait': return sleep(a.seconds * 1000);
       case 'obs_media': return this.obs.restartMedia(a.source);
       case 'obs_scene': {
-        const prev = a.returnAfter > 0 ? await this.obs.currentScene() : null;
-        await this.obs.switchScene(a.scene);
-        if (prev && prev !== a.scene) { await sleep(a.returnAfter * 1000); await this.obs.switchScene(prev); }
+        // 切り替えが重なっても、いちばん初めのシーンへ、いちばん後の動作が戻す
+        const token = this.sceneToken = Symbol();
+        const release = () => { if (this.sceneToken === token) this.sceneToken = this.sceneBase = null; };
+        try {
+          if (!(a.returnAfter > 0)) { release(); return await this.obs.switchScene(a.scene); }
+          const base = await (this.sceneBase ??= this.obs.currentScene());
+          await this.obs.switchScene(a.scene);
+          if (!base || base === a.scene) return;
+          await sleep(a.returnAfter * 1000);
+          if (this.sceneToken === token) { release(); await this.obs.switchScene(base); }
+        } finally { release(); }
         return;
       }
       case 'obs_source': return this.#showSource(a);

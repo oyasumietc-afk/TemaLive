@@ -4,6 +4,7 @@ import { mkdirSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { avatarKey } from './normalize.mjs';
+import { giftKeys, giftInKeys } from './goals.mjs';
 
 const SCHEMA_VERSION = 2;
 
@@ -269,7 +270,7 @@ export class Store {
     const giftBreakdown = this.sql(`SELECT e.gift_id AS giftId, MAX(e.gift_name) AS giftName, ld_label(e.gift_id, MAX(e.gift_name)) AS giftLabel, MAX(e.unit_coins) AS unitCoins, SUM(e.count) AS count, SUM(e.coins) AS coins, MAX(ld_skip(e.gift_id, e.gift_name)) AS excluded
       FROM events e JOIN sessions s ON s.id=e.session WHERE e.session=? AND e.type='gift' AND ${COUNTED}
       GROUP BY e.gift_id ORDER BY excluded, coins DESC, count DESC`).all(id);
-    const timeline = this.sql(`SELECT (e.at - ?) / 60000 AS minute,
+    const timeline = this.sql(`SELECT CAST((e.at - ?) / 60000 AS INTEGER) AS minute,
       COALESCE(SUM(CASE WHEN ${GIFT} THEN e.coins END),0) AS coins,
       COALESCE(SUM(CASE WHEN e.type='like' THEN e.count END),0) AS likes,
       COALESCE(SUM(e.type='chat'),0) AS comments, COALESCE(SUM(e.type='follow'),0) AS follows
@@ -341,11 +342,10 @@ export class Store {
   }
 
   /** "Rose, 5655" のような指定（名前またはID）。空なら何も外さない */
-  setExcludedGifts(spec) { this.excludedKeys = String(spec ?? '').split(/[,、]/).map(x => x.trim().toLowerCase()).filter(Boolean); }
+  setExcludedGifts(spec) { this.excludedKeys = giftKeys(spec); }
   isExcludedGift(name, id) {
     if (!this.excludedKeys.length) return false;
-    const n = String(name ?? '').toLowerCase(), g = String(id ?? ''), l = String(this.giftLabels.get(g) ?? '').toLowerCase();
-    return this.excludedKeys.some(k => k === n || (g && k === g) || (l && k === l));
+    return giftInKeys(this.excludedKeys, name, id, this.giftLabels.get(String(id ?? '')));
   }
 
   /** ギフトの日本語の表示名（ギフトID → 名前） */
@@ -353,13 +353,13 @@ export class Store {
   giftLabel(id, name) { return this.giftLabels.get(String(id ?? '')) ?? name ?? null; }
   giftIdByLabel(label) { const l = String(label ?? '').toLowerCase(); for (const [k, v] of this.giftLabels) if (v.toLowerCase() === l) return k; return null; }
 
-  /** この配信の初見の人数（ほかの配信に記録が無い人）。テスト用の記録では全員を初見とみなす */
+  /** この配信の初見の人数（それより前の配信に記録が無い人。あとの配信にまた来ても初見のまま）。テスト用の記録では全員を初見とみなす */
   sessionNewcomers(id) {
     const session = this.session(id);
     if (!session) return 0;
     if (session.mode !== 'live') return this.sql("SELECT COUNT(DISTINCT user_id) AS n FROM events WHERE session=? AND user_id<>''").get(id).n;
     return this.sql(`SELECT COUNT(DISTINCT e.user_id) AS n FROM events e WHERE e.session=? AND e.user_id<>'' AND e.test=0 AND NOT EXISTS (
-        SELECT 1 FROM events x JOIN sessions sx ON sx.id=x.session WHERE x.user_id=e.user_id AND x.session<>e.session AND sx.mode='live' AND sx.account=? AND x.test=0)`).get(id, session.account).n;
+        SELECT 1 FROM events x JOIN sessions sx ON sx.id=x.session WHERE x.user_id=e.user_id AND x.session<>e.session AND sx.mode='live' AND sx.account=? AND x.test=0 AND sx.started<?)`).get(id, session.account, session.started).n;
   }
 
   // ---------- ギフト一覧 ----------
@@ -452,7 +452,7 @@ export class Store {
   /** これまでに届いたギフトの一覧（トリガー・目標の指定用） */
   knownGifts() {
     return this.sql(`SELECT gift_id AS id, MAX(gift_name) AS name, MAX(unit_coins) AS coins, SUM(count) AS count, MAX(at) AS last
-      FROM events WHERE type='gift' AND gift_id IS NOT NULL GROUP BY gift_id ORDER BY last DESC LIMIT 300`).all()
+      FROM events WHERE type='gift' AND gift_id IS NOT NULL GROUP BY gift_id ORDER BY last DESC LIMIT 3000`).all()
       .map(g => ({ ...g, label: this.giftLabels.get(String(g.id)) ?? null, excluded: this.isExcludedGift(g.name, g.id), icon: this.sql('SELECT url FROM gift_icons WHERE gift_id=?').get(String(g.id))?.url ?? null }));
   }
 

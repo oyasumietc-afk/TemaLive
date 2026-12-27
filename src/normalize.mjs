@@ -46,9 +46,6 @@ export function avatarKey(url) {
   } catch { return null; }
 }
 
-/**
- * @returns {null | {type,at,msgId,userId,handle,nickname,avatar, ...}}
- */
 /** 表示しても何も見えない名前か（空白・ゼロ幅文字・特殊用途の文字・ハングルの空白文字だけ） */
 export const isBlankName = s => !String(s ?? '').replace(/[\s\u00AD\u115F\u1160\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFF]/g, '');
 
@@ -60,6 +57,9 @@ function hasValue(v) {
   return true;
 }
 
+/**
+ * @returns {null | {type,at,msgId,userId,handle,nickname,avatar, ...}}
+ */
 export function normalize(type, p = {}, now = Date.now()) {
   if (!EVENT_TYPES.includes(type) || !p || typeof p !== 'object') return null;
   const u = p.user ?? {};

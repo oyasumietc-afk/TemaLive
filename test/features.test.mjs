@@ -410,7 +410,7 @@ test('公式画面から集めた日本語名を、ギフト画像のファイ�
     const r = send('5879', 'Doughnut', H2);
     assert.equal(t.engine.settings.giftNamesJa['5879'], 'ドーナツ');
     assert.equal(t.store.giftLabel('5879', 'Doughnut'), 'ドーナツ');
-    assert.equal(r.giftLabel, 'Doughnut', 'その1回目の表示はまだ届いた名前');
+    assert.equal(r.giftLabel, 'ドーナツ', '1回目の表示から日本語名');
     // 手で書き換えたら「集めた名前」の印は外れ、以後は上書きしない
     t.engine.saveSettings({ giftNamesJa: { ...t.engine.settings.giftNamesJa, 5487: '指ハート' } });
     assert.equal(t.engine.settings.giftNamesAuto['5487'], undefined);

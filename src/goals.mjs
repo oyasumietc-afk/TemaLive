@@ -29,13 +29,16 @@ export function sanitizeGoal(g = {}) {
   };
 }
 
-/** "バラ, 5655" のような指定（名前・日本語の表示名・ギフトID、カンマ区切り）をギフトと照合 */
+/** "バラ, 5655" のような指定を、カンマで区切った並びにする */
+export const giftKeys = spec => String(spec ?? '').split(/[,、]/).map(s => s.trim().toLowerCase()).filter(Boolean);
+/** 指定の並び keys に、名前・日本語の表示名・ギフトIDのどれかがあるか。名前にカンマが入るギフト（Go, Agent Honey! など）は、続きの並びとして探す */
+export function giftInKeys(keys, ...names) {
+  return names.some(n => { const p = giftKeys(n); return p.length > 0 && keys.some((_, i) => p.every((x, j) => keys[i + j] === x)); });
+}
+/** 指定（名前・日本語の表示名・ギフトID、カンマ区切り）をギフトと照合。空ならすべて */
 export function giftMatches(spec, giftName, giftId, giftLabel) {
-  const keys = String(spec ?? '').split(/[,、]/).map(s => s.trim().toLowerCase()).filter(Boolean);
-  if (!keys.length) return true;
-  const name = String(giftName ?? '').toLowerCase(), gid = String(giftId ?? '');
-  const label = String(giftLabel ?? '').toLowerCase();
-  return keys.some(k => k === name || k === gid || (label && k === label));
+  const keys = giftKeys(spec);
+  return !keys.length || giftInKeys(keys, giftName, giftId, giftLabel);
 }
 
 export function metricValue(goal, c) {
@@ -60,8 +63,9 @@ export function advance(goal, counters, st, raw) {
   const hits = [];
   if (goal.mode === 'once') {
     const p = progress(goal, counters, st, raw);
-    if (p.reached && !st.done) { st.done = true; hits.push(p.target); }
-    if (!p.reached) st.done = false;
+    if (p.reached && !st.done) { st.done = true; st.doneTarget = p.target; hits.push(p.target); }
+    // 同時視聴は増えたり減ったりするので、一度達成したら（目標値を変えるまで）達成のままにする
+    if (!p.reached && !(goal.metric === 'viewers' && st.doneTarget === p.target)) st.done = false;
     return hits;
   }
   for (let i = 0; i < 20; i++) {

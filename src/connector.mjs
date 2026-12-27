@@ -44,6 +44,7 @@ export class TikTokConnection extends EventEmitter {
   }
   #fail(code) {
     if (this.state === 'closed' || this.state === 'failed') return;
+    if (this.state === 'connected') return this.#close('disconnected');   // つながった後に受信の部品が落ちたときは、切断と同じに扱う（自動で再接続する）
     clearTimeout(this.timer); this.state = 'failed';
     this.emit('failed', code);
     this.#terminate();

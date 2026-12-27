@@ -14,6 +14,7 @@ export const CLIP_TIERS = [
   { coins: 10000, pre: 60, post: 60 },
   { coins: 5000, pre: 30, post: 30 },
 ];
+export const MAX_CLIP_MS = 5 * 60 * 1000;   // まとめた1本の長さの上限（高額ギフトが続いたとき、映像をためすぎないように）
 export const MAX_PRE = Math.max(...CLIP_TIERS.map(t => t.pre));
 export const tierFor = unitCoins => CLIP_TIERS.find(t => (unitCoins ?? 0) >= t.coins) ?? null;
 
@@ -91,8 +92,8 @@ export class GiftClips extends EventEmitter {
       return;
     }
     const t = this.now();
-    // 前の1本の後ろの時間に重なるなら、1本にまとめて後ろをのばす
-    if (this.open && t - tier.pre * 1000 <= this.open.end) {
+    // 前の1本をまだ録っている間なら、1本にまとめて後ろをのばす（録り終えて切り出している最中なら、別の1本にする）
+    if (this.open && t <= this.open.end && t + tier.post * 1000 - this.open.start <= MAX_CLIP_MS) {
       this.open.end = Math.max(this.open.end, t + tier.post * 1000);
       this.open.start = Math.min(this.open.start, t - tier.pre * 1000);
       this.open.gifts.push(gift);

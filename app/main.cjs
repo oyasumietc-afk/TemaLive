@@ -5,7 +5,7 @@ const { GiftNameCollector } = require('./giftnames.cjs');
 const { ViewerRecorder } = require('./recorder.cjs');
 
 const PORT = Number(process.env.LIVEDECK_PORT) || 21213;
-let local, win, collector, recorder, quitting = false;
+let local, win, collector, recorder, quitting = false, closed = false;
 
 if (process.env.LIVEDECK_TEST_DATA) app.setPath('userData', path.resolve(process.env.LIVEDECK_TEST_DATA));
 else {
@@ -29,7 +29,7 @@ function shrinkImage(buf, size) {
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
-  app.on('second-instance', () => { if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  app.on('second-instance', () => { if (win && !win.isDestroyed()) { if (win.isMinimized()) win.restore(); win.focus(); } });
   app.whenReady().then(async () => {
     const { createServer } = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'server.mjs')).href);
     // 前回の更新でダウンロードしたインストーラーを片付ける（まだ使われていれば消せないので、そのときは次回）
@@ -59,6 +59,8 @@ else {
       webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true },
     });
     win.removeMenu();
+    // 本体の窓を閉じたら、ほかの窓（ギフト名を集める隠れた窓・視聴画面・プレビュー）が残っていても必ず終える
+    win.on('closed', () => { win = null; app.quit(); });
     win.webContents.on('will-navigate', (e, url) => { if (!sameOrigin(url)) { e.preventDefault(); if (/^https:\/\//.test(url)) shell.openExternal(url); } });
     win.webContents.setWindowOpenHandler(({ url }) => {
       if (sameOrigin(url)) return { action: 'allow', overrideBrowserWindowOptions: { width: 700, height: 500, autoHideMenuBar: true, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } } };
@@ -66,7 +68,7 @@ else {
       return { action: 'deny' };
     });
     const trusted = e => { if (!sameOrigin(e.senderFrame?.url ?? '')) throw new Error('UNTRUSTED'); };
-    ipcMain.handle('copy', (e, text) => { trusted(e); clipboard.writeText(String(text).slice(0, 2000)); return true; });
+    ipcMain.handle('copy', (e, text) => { trusted(e); clipboard.writeText(String(text).slice(0, 50000)); return true; });
     ipcMain.handle('open-data-folder', e => { trusted(e); return shell.openPath(local.store.dir); });
     ipcMain.handle('open-media-folder', e => { trusted(e); return shell.openPath(path.join(local.store.dir, 'media')); });
     ipcMain.handle('show-file', (e, file) => { trusted(e); const f = path.resolve(String(file)); if (f.startsWith(path.resolve(local.store.dir))) shell.showItemInFolder(f); return true; });
@@ -124,12 +126,14 @@ else {
 
   app.on('window-all-closed', () => app.quit());
   app.on('before-quit', event => {
-    if (local && !quitting) {
-      event.preventDefault();
-      quitting = true;
-      try { collector?.close(); } catch {}
-      try { recorder?.close(); } catch {}
-      local.close().catch(() => {}).finally(() => app.quit());
-    }
+    // 後片付け（記録を閉じるなど）が済むまでは終わらせない。片付けで窓が閉じて、もう一度ここへ来ても待つ
+    if (!local || closed) return;
+    event.preventDefault();
+    if (quitting) return;
+    quitting = true;
+    try { collector?.close(); } catch {}
+    try { recorder?.close(); } catch {}
+    // 万一片付けが止まっても、見えないまま残らないようにする
+    Promise.race([local.close(), new Promise(r => setTimeout(r, 8000))]).catch(() => {}).finally(() => { closed = true; app.quit(); });
   });
 }

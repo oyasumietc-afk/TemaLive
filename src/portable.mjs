@@ -2,6 +2,7 @@
 // パスワードやAPIキー、配信アカウント名、記録データは書き出さない。
 import { readdir, readFile, writeFile, stat, access } from 'node:fs/promises';
 import { join, extname, basename } from 'node:path';
+import { giftKeys } from './goals.mjs';
 
 export const FORMAT = 'livedeck-settings';
 export const MEDIA_EXT = new Set(['.mp3', '.wav', '.ogg', '.m4a', '.mp4', '.webm', '.gif', '.png', '.webp', '.jpg', '.jpeg']);
@@ -10,7 +11,9 @@ export const MAX_EXPORT_MEDIA = 100 * 1024 * 1024;
 export class PortableError extends Error { constructor(message, status = 400) { super(message); this.status = status; } }
 
 export function safeMediaName(name) {
-  const n = basename(String(name ?? '')).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 120);
+  let n = basename(String(name ?? '')).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_');
+  const ext = extname(n);
+  if (n.length > 120) n = n.slice(0, 120 - ext.length).toWellFormed().replace(/\uFFFD$/, '') + ext;   // 長い名前は、拡張子を残して縮める
   if (!n || n.startsWith('.') || !MEDIA_EXT.has(extname(n).toLowerCase()))
     throw new PortableError('対応していないファイル形式です（mp3 / wav / ogg / m4a / mp4 / webm / gif / png / webp / jpg）');
   return n;
@@ -75,7 +78,15 @@ export async function importBundle({ engine, mediaDir, bundle, mode = 'merge', a
   const goals = engine.setGoals(merge(engine.goals, Array.isArray(bundle.goals) ? bundle.goals : []));
   const triggers = engine.setTriggers(merge(engine.triggers, Array.isArray(bundle.triggers) ? bundle.triggers : []));
   if (applySettings && bundle.settings && typeof bundle.settings === 'object') {
-    const { saveComments, autoReconnect, welcome, excludedGifts, giftNamesJa, obs } = bundle.settings;
+    let { saveComments, autoReconnect, welcome, excludedGifts, giftNamesJa, obs } = bundle.settings;
+    if (mode !== 'replace') {   // 追加のときは、今ある日本語名・集計から外すギフトを残して足す（同じものは読み込む側で上書き）
+      const cur = engine.settings;
+      if (giftNamesJa && typeof giftNamesJa === 'object') giftNamesJa = { ...cur.giftNamesJa, ...giftNamesJa };
+      if (typeof excludedGifts === 'string') {
+        const have = giftKeys(cur.excludedGifts);
+        excludedGifts = [cur.excludedGifts, ...excludedGifts.split(/[,、]/).map(x => x.trim()).filter(x => x && !have.includes(x.toLowerCase()))].filter(Boolean).join(', ');
+      }
+    }
     engine.saveSettings({ saveComments, autoReconnect, welcome, excludedGifts, giftNamesJa, obs: obs && typeof obs === 'object' ? { url: obs.url, autoConnect: obs.autoConnect } : undefined });
   }
   return { goals: goals.length, triggers: triggers.length, media };

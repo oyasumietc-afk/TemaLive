@@ -14,6 +14,13 @@ function liveEvents(role, onMessage, onLost) {
   open();
 }
 
+/** 「このギフトだけ」（?only=Rose,5655）の指定に当たるか。only はカンマで区切った並び。名前にカンマが入るギフトは、続きの並びとして探す（src/goals.mjs の giftInKeys と同じ） */
+function giftAccepts(only, item) {
+  if (!only.length) return true;
+  const parts = v => String(v ?? '').split(/[,、]/).map(s => s.trim().toLowerCase()).filter(Boolean);
+  return [item.giftName, item.giftLabel, item.giftId].some(n => { const p = parts(n); return p.length > 0 && only.some((_, i) => p.every((x, j) => only[i + j] === x)); });
+}
+
 /**
  * ギフトの画像を読み込む。まずアプリが用意した小さな写し（数MBある画像もあるため）、だめなら元の画像。
  * どちらも読めないとき・返事が無いときは、間を空けて何度でもやり直す（一度の失敗でずっと頭文字の丸にならないように）。

@@ -3,6 +3,7 @@ import http from 'node:http';
 import { readFile, stat, readdir, mkdir, unlink, rename } from 'node:fs/promises';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { join, extname, resolve, basename } from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { Store } from './db.mjs';
@@ -74,6 +75,8 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
   const json = (res, data, status = 200) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(data)); };
   const csv = (res, name, content) => { res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}` }); res.end(content); };
 
+  // ファイルを流す。途中で読むのをやめられたら、ファイルも閉じる（開いたままだと、差し替えや削除ができない）
+  const sendFile = (stream, res) => pipeline(stream, res).catch(() => {});
   async function serveFile(req, res, file, { download = false } = {}) {
     let st; try { st = await stat(file); } catch { throw new HttpError(404, 'ファイルがありません'); }
     if (!st.isFile()) throw new HttpError(404, 'ファイルがありません');
@@ -87,11 +90,12 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
       start = Math.max(0, start); end = Math.min(st.size - 1, end);
       if (start > end) { res.writeHead(416, { 'content-range': `bytes */${st.size}` }); return res.end(); }
       res.writeHead(206, { ...headers, 'content-range': `bytes ${start}-${end}/${st.size}`, 'content-length': end - start + 1 });
-      return createReadStream(file, { start, end }).pipe(res);
+      if (req.method === 'HEAD') return res.end();
+      return sendFile(createReadStream(file, { start, end }), res);
     }
     res.writeHead(200, { ...headers, 'content-length': st.size });
     if (req.method === 'HEAD') return res.end();
-    createReadStream(file).pipe(res);
+    return sendFile(createReadStream(file), res);
   }
 
 
@@ -118,6 +122,17 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
       case 'chat': return ['chat', { common, user, content: String(b.comment || 'こんにちは！').slice(0, 200) }];
       case 'roomUser': return ['roomUser', { total: Math.max(0, Number(b.viewers) || 10) }];
       default: throw new HttpError(400, '不明なテスト種別です');
+    }
+  }
+
+  // 再生中などで使われているファイルは、少し待ってやり直す。それでもだめなら、そのことを伝える
+  async function whenFree(fn) {
+    for (let i = 0; ; i++) {
+      try { return await fn(); } catch (e) {
+        if (!['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e;
+        if (i >= 4) throw new HttpError(409, 'このファイルはいま使われています（再生中など）。再生が終わってから、もう一度試してください');
+        await new Promise(r => setTimeout(r, 250));
+      }
     }
   }
 
@@ -172,7 +187,7 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
     if (seg[0] === 'sessions' && seg[1]) {
       const id = seg[1];
       if (!seg[2] && m === 'GET') { const d = store.sessionDetail(id); if (!d) throw new HttpError(404, '記録がありません'); return json(res, d); }
-      if (!seg[2] && m === 'DELETE') { if (engine.session?.id === id) throw new HttpError(409, '記録中の配信は削除できません'); store.deleteSession(id); return json(res, { ok: true }); }
+      if (!seg[2] && m === 'DELETE') { if (engine.session?.id === id) throw new HttpError(409, '記録中の配信は削除できません'); store.deleteSession(id); engine.recordsChanged(); return json(res, { ok: true }); }
       if (seg[2] === 'title' && m === 'POST') { store.renameSession(id, (await body(req)).title); return json(res, { ok: true }); }
       if (seg[2] === 'events' && m === 'GET') return json(res, { events: store.sessionEvents(id, { type: url.searchParams.get('type') || undefined, userId: url.searchParams.get('user') || undefined, limit: Math.min(2000, Number(url.searchParams.get('limit')) || 300), offset: Number(url.searchParams.get('offset')) || 0 }) });
       if (seg[2] === 'listeners' && m === 'GET') { const d = store.sessionListeners(id); if (!d) throw new HttpError(404, '記録がありません'); return json(res, d); }
@@ -214,7 +229,7 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
       if (!store.setListenerInfo(String(b.account ?? ''), String(b.user ?? ''), info)) throw new HttpError(404, 'リスナーが見つかりません');
       return json(res, { ok: true, profile: store.listenerDetail(String(b.account ?? ''), String(b.user ?? ''))?.profile });
     }
-    if (p === '/api/listeners/delete' && m === 'POST') { const b = await body(req); store.deleteListener(String(b.account ?? ''), String(b.user ?? '')); return json(res, { ok: true }); }
+    if (p === '/api/listeners/delete' && m === 'POST') { const b = await body(req), account = String(b.account ?? ''), user = String(b.user ?? ''); store.deleteListener(account, user); engine.recordsChanged({ removedUser: account === engine.session?.account ? user : null }); return json(res, { ok: true }); }
     if (p === '/api/jar' && m === 'GET') return json(res, engine.jarState());
     if (p === '/api/random' && m === 'GET') return json(res, engine.randomState(url.searchParams.get('session') || undefined));
     if (seg[0] === 'events' && seg[1] && seg[2] === 'random' && m === 'POST') { const b = await body(req); return json(res, engine.setRandom(seg[1], { random: b.random === undefined ? undefined : !!b.random, memo: b.memo })); }
@@ -244,15 +259,14 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
       const name = safeMediaName(url.searchParams.get('name'));
       const tmp = join(mediaDir, `.upload-${randomUUID()}`);
       let size = 0;
-      await new Promise((ok, fail) => {
-        const out = createWriteStream(tmp);
-        req.on('data', ch => { size += ch.length; if (size > MAX_UPLOAD) { req.destroy(); out.destroy(); fail(new HttpError(413, 'ファイルが大きすぎます（300MBまで）')); } });
-        req.pipe(out); out.on('finish', ok); out.on('error', fail); req.on('error', fail);
-      }).catch(async e => { await unlink(tmp).catch(() => {}); throw e; });
-      await rename(tmp, join(mediaDir, name));
+      const limited = async function* (src) { for await (const ch of src) { size += ch.length; if (size > MAX_UPLOAD) throw new HttpError(413, 'ファイルが大きすぎます（300MBまで）'); yield ch; } };
+      try {
+        await pipeline(req, limited, createWriteStream(tmp));
+        await whenFree(() => rename(tmp, join(mediaDir, name)));
+      } catch (e) { await unlink(tmp).catch(() => {}); throw e; }
       return json(res, { name, size });
     }
-    if (p === '/api/media' && m === 'DELETE') { await unlink(join(mediaDir, safeMediaName(url.searchParams.get('name')))).catch(() => {}); return json(res, { ok: true }); }
+    if (p === '/api/media' && m === 'DELETE') { const f = join(mediaDir, safeMediaName(url.searchParams.get('name'))); await whenFree(() => unlink(f)).catch(e => { if (e.code !== 'ENOENT') throw e; }); return json(res, { ok: true }); }
     throw new HttpError(404, 'Not found');
   }
 
@@ -299,6 +313,7 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
       if (!file.startsWith(resolve(PUBLIC))) throw new HttpError(403, 'Forbidden');
       return await serveFile(req, res, file);
     } catch (error) {
+      if (req.destroyed && !req.complete) return;   // 送っている途中で相手がやめた（返事の相手がいない）
       const status = error.status ?? 500;
       if (status === 500) console.error(error);
       if (!res.headersSent) json(res, { error: status === 500 ? `内部エラー: ${error.message}` : error.message }, status);
@@ -331,7 +346,10 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
     async close() {
       updates.stop(); clips.close(); engine.close(); obs.disconnect();
       for (const c of clients) { try { if (c.ws) c.ws.terminate(); else c.res.end(); } catch {} }
-      await new Promise(r => server.close(r));
+      // 動画の読み込みなどが途中で止まっていても、待たずに切って終わる
+      const done = new Promise(r => server.close(r));
+      server.closeAllConnections();
+      await done;
       store.close();
     },
   };

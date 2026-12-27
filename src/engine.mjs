@@ -1,10 +1,11 @@
 // 接続・記録・集計・目標・トリガーをまとめる中心部分。
 import { EventEmitter } from 'node:events';
 import { normalize, isBlankName } from './normalize.mjs';
-const nm = (name, handle) => (isBlankName(name) ? (handle ? '@' + handle : '（名前なし）') : name);
 import { TikTokConnection, messageFor } from './connector.mjs';
 import { sanitizeGoal, progress, advance, metricValue, sessionMetric } from './goals.mjs';
 import { sanitizeTrigger, timesToFire, ActionRunner } from './triggers.mjs';
+
+const nm = (name, handle) => (isBlankName(name) ? (handle ? '@' + handle : '（名前なし）') : name);
 
 const CHANGE_NAMES = { handle: 'ID', nickname: '名前', avatar: 'アイコン', bio: 'プロフィール' };
 
@@ -45,6 +46,9 @@ export function sanitizeGiftNames(v) {
   return out;
 }
 const RECONNECT_DELAYS = [5, 15, 30, 60, 120];
+const STABLE_MS = 60_000;             // これより長くつながっていたら、次に切れたときの再接続を1回目から数え直す
+const STREAK_END_MS = 60_000;         // 連打が終わったあと、同じ連打の遅れた通知とみなす時間
+const STREAK_KEEP_MS = 60 * 60_000;   // 終わりの合図が来なかった連打を覚えておく時間
 export const VISITOR_NAMES = { new: '初見', returning: '久しぶり', regular: '常連', normal: '' };
 const clampInt = (v, min, max, d) => { const n = Math.floor(Number(v)); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : d; };
 
@@ -77,7 +81,7 @@ export class Engine extends EventEmitter {
     this.conn = null;
     this.status = { state: 'idle', user: '', message: '', since: null, roomTitle: '' };
     this.session = null; this.counters = emptyCounters(); this.gifterSet = new Set(); this.userSet = new Set();
-    this.streaks = new Map(); this.looseStreaks = new Map(); this.warnedGifts = new Set(); this.recent = []; this.goalState = {}; this.goalTotals = new Map(); this.goalPast = new Map(); this.reconnectAttempt = 0; this.reconnectTimer = null;
+    this.streaks = new Map(); this.looseStreaks = new Map(); this.giftMsgs = new Set(); this.liveAt = 0; this.warnedGifts = new Set(); this.recent = []; this.goalState = {}; this.goalTotals = new Map(); this.goalPast = new Map(); this.reconnectAttempt = 0; this.reconnectTimer = null;
     this.logs = [];
     this.overlayClientCount = () => 0;
     this.runner = new ActionRunner({ obs, broadcast: m => this.broadcast(m), log: (l, m) => this.log(l, m), overlayClients: () => this.overlayClientCount() });
@@ -114,7 +118,7 @@ export class Engine extends EventEmitter {
       if (next !== s.excludedGifts) {
         s.excludedGifts = next;
         this.store.setExcludedGifts(next);
-        if (this.session) this.#resetCounters({ keepRecent: true }); // 今の配信の集計も記録から数え直す
+        this.recordsChanged(); // 今の配信の集計と、配信をまたぐ目標を記録から数え直す
       }
     }
     if (typeof patch.collectGiftNames === 'boolean' && patch.collectGiftNames !== s.collectGiftNames) {
@@ -127,7 +131,7 @@ export class Engine extends EventEmitter {
       for (const [id, n] of Object.entries(s.giftNamesAuto)) if (s.giftNamesJa[id] !== n) delete s.giftNamesAuto[id];
       this.store.setGiftLabels(s.giftNamesJa);
       // 日本語名でも「集計から外すギフト」や目標の指定に当てはまるので、今の配信を数え直す
-      if (this.session) this.#resetCounters({ keepRecent: true }); else this.broadcast({ kind: 'jarReload' });
+      this.recordsChanged();
     }
     if (patch.welcome && typeof patch.welcome === 'object') {
       if (patch.welcome.regularVisits != null) s.welcome.regularVisits = clampInt(patch.welcome.regularVisits, 2, 1000, s.welcome.regularVisits);
@@ -187,7 +191,10 @@ export class Engine extends EventEmitter {
     // 配信をまたぐ目標：新しく作ったとき・数えるものを変えたときは、いまから数え始める。やめた目標の記録は消す
     for (const g of this.goals) {
       const old = before.get(g.id);
-      if (g.scope === 'total' && (!old || old.scope !== 'total' || old.metric !== g.metric || old.gift !== g.gift)) this.#resetTotal(g);
+      const changed = !old || old.scope !== g.scope || old.metric !== g.metric || old.gift !== g.gift;
+      if (changed && g.scope === 'total') this.#resetTotal(g);
+      // この配信だけの目標：数えるものが変わったら、前の数え方のリセット・手直し・達成の印は使わない
+      if (changed && this.goalState[g.id]) { delete this.goalState[g.id]; this.#saveGoalState(); }
     }
     for (const [id, old] of before) if (old.scope === 'total' && !this.goals.some(g => g.id === id && g.scope === 'total')) { this.store.del(this.#totalKey(id)); this.goalTotals.delete(id); }
     this.goalPast.clear();
@@ -210,6 +217,7 @@ export class Engine extends EventEmitter {
   // ---------- 配信をまたぐ目標（リセットするまで数え続ける） ----------
   // 状態 { since: 数え始めた時刻, offSid: そのとき記録中だった配信, off: その配信のそれまでの数, adjust, level, done } を目標ごとに保存する。
   // 数 = since より後に始まった配信の合計 ＋（offSid の配信の数 − off）＋ いま記録中の配信の数
+  // 同時視聴は足す数ではないので、数え始めてからのいちばん多い人数（peak）にする
   #totalKey(id) { return `goalTotal:${this.profile}:${id}`; }
   #totalState(g) {
     let st = this.goalTotals.get(g.id);
@@ -217,7 +225,7 @@ export class Engine extends EventEmitter {
     return st;
   }
   #resetTotal(g) {
-    const st = { since: Date.now(), offSid: this.session?.id ?? null, off: this.session ? metricValue(g, this.counters) : 0, adjust: 0, level: 0, done: false };
+    const st = { since: Date.now(), offSid: this.session?.id ?? null, off: this.session && g.metric !== 'viewers' ? metricValue(g, this.counters) : 0, adjust: 0, level: 0, done: false, ...(g.metric === 'viewers' ? { peak: this.session ? this.counters.viewers : 0 } : {}) };
     this.goalTotals.set(g.id, st); this.goalPast.clear();
     this.store.set(this.#totalKey(g.id), st);
     return st;
@@ -233,8 +241,9 @@ export class Engine extends EventEmitter {
       if (s.id === this.session?.id) continue;
       const counted = s.started >= st.since, partial = s.id === st.offSid;
       if (!counted && !partial) continue;
+      if (max && partial && st.peak != null) continue;   // 数え始める前の人数は入れない（数え始めてからの分は peak にある）
       const v = sessionMetric(g, { totals: s, newcomers: g.metric === 'newcomers' ? this.store.sessionNewcomers(s.id) : 0, gifts: g.metric === 'gift' ? this.store.sessionDetail(s.id)?.giftBreakdown ?? [] : [], peakViewers: s.peak_viewers ?? 0 });
-      const add = partial && !counted ? Math.max(0, v - (st.off ?? 0)) : v;
+      const add = partial && !counted && !max ? Math.max(0, v - (st.off ?? 0)) : v;
       sum = max ? Math.max(sum, add) : sum + add;
     }
     this.goalPast.set(key, sum);
@@ -242,9 +251,17 @@ export class Engine extends EventEmitter {
   }
   #totalRaw(g) {
     const st = this.#totalState(g), past = this.#pastTotal(g, st);
+    if (g.metric === 'viewers') {
+      if (!this.session) return Math.max(past, st.peak ?? 0);
+      const s = this.session, now = this.counters.viewers;
+      // 数え始めたときの配信は、その前の人数を入れないように自分で覚える。ほかの配信は、配信ごとの最大視聴を使う
+      if (s.id !== st.offSid) return Math.max(past, st.peak ?? 0, now, s.mode === 'live' ? this.store.session(s.id)?.peak_viewers ?? 0 : 0);
+      if (now > (st.peak ?? 0) && s.mode === 'live') { st.peak = now; this.#saveTotal(g); }
+      return Math.max(past, st.peak ?? 0, now);
+    }
     if (!this.session) return past;
     const cur = Math.max(0, metricValue(g, this.counters) - (st.offSid === this.session.id ? st.off ?? 0 : 0));
-    return g.metric === 'viewers' ? Math.max(past, cur) : past + cur;
+    return past + cur;
   }
   #emitGoals() { this.broadcast({ kind: 'goals', goals: this.goalViews() }); }
   adjustGoal(id, { delta, reset } = {}) {
@@ -252,13 +269,14 @@ export class Engine extends EventEmitter {
     if (!g) return null;
     if (g.scope === 'total') {
       const st = reset ? this.#resetTotal(g) : this.#totalState(g);
+      if (reset && g.metric === 'viewers') advance(g, this.counters, st, this.#totalRaw(g));   // いまの人数で届いている分は、達成の演出を出さずに済みにする
       if (Number.isFinite(delta)) st.adjust = (st.adjust ?? 0) + Math.trunc(delta);
       this.#checkGoals({});
       this.#saveTotal(g); this.#emitGoals();
       return progress(g, this.counters, st, this.#totalRaw(g));
     }
     const st = (this.goalState[id] ??= {});
-    if (reset) { const p = progress(g, this.counters, { ...st, adjust: 0, offset: 0 }); st.offset = p.current; st.adjust = 0; st.level = 0; st.done = false; }
+    if (reset) { const p = progress(g, this.counters, { ...st, adjust: 0, offset: 0 }); st.offset = g.metric === 'viewers' ? 0 : p.current; st.adjust = 0; st.level = 0; st.done = false; if (g.metric === 'viewers') advance(g, this.counters, st); }
     if (Number.isFinite(delta)) st.adjust = (st.adjust ?? 0) + Math.trunc(delta);
     this.#checkGoals({});
     this.#saveGoalState(); this.#emitGoals();
@@ -307,7 +325,7 @@ export class Engine extends EventEmitter {
     this.conn = conn;
     conn.on('connected', info => {
       if (this.conn !== conn) return;
-      this.reconnectAttempt = 0;
+      this.liveAt = Date.now();
       this.#setStatus({ state: 'live', message: '接続中', since: Date.now(), roomTitle: info?.title ?? '' });
       this.log('info', `@${user} の配信に接続しました`);
     });
@@ -331,6 +349,8 @@ export class Engine extends EventEmitter {
         this.#setStatus({ state: 'idle', message: '配信が終了しました。記録を保存しました。', since: null });
         this.log('info', '配信終了を受信しました');
       } else if (reason === 'disconnected' && this.settings.autoReconnect) {
+        // つながってもすぐ切れるのを繰り返すときは、間を空けていく（あきらめはしない）
+        this.reconnectAttempt = Date.now() - this.liveAt >= STABLE_MS ? 0 : Math.min(this.reconnectAttempt, RECONNECT_DELAYS.length - 1);
         this.log('warn', '接続が切れました。自動で再接続します');
         this.#scheduleReconnect(user);
       } else if (reason !== 'user') {
@@ -364,11 +384,20 @@ export class Engine extends EventEmitter {
     if (!this.session) return;
     this.store.endSession(this.session.id);
     this.store.deleteSessionIfEmpty(this.session.id);
-    this.session = null; this.streaks.clear(); this.looseStreaks.clear(); this.warnedGifts.clear();
+    this.session = null; this.streaks.clear(); this.looseStreaks.clear(); this.giftMsgs.clear(); this.warnedGifts.clear();
     this.#resetCounters();
   }
 
   endTestSession() { if (this.session?.mode === 'test') { this.#endSession(); this.#setStatus({}); } }
+
+  /** 記録が変わった（過去の配信やリスナーを消した・数え方を変えた）ので、集計・目標・ギフト演出を記録から作り直す */
+  recordsChanged({ removedUser = null } = {}) {
+    if (removedUser) this.recent = this.recent.filter(v => v.userId !== removedUser);
+    if (this.session) return this.#resetCounters({ keepRecent: true });
+    this.goalPast.clear();
+    this.broadcast({ kind: 'jarReload' });
+    this.#emitGoals();
+  }
 
   #resetCounters({ keepRecent = false } = {}) {
     const viewers = this.counters.viewers, roomLikes = this.counters.roomLikes;
@@ -473,11 +502,20 @@ export class Engine extends EventEmitter {
 
   /** この通知で増えた個数。連打の途中経過は累計で何度も届くので、前回との差だけを数える */
   #giftCount(e) {
+    // 同じ通知の2回目。個数が増えなかった通知（連打の終わりの合図など）は記録に残らないので、ここで見分ける
+    if (e.msgId) {
+      if (this.giftMsgs.has(e.msgId)) return 0;
+      this.giftMsgs.add(e.msgId);
+      if (this.giftMsgs.size > 5000) for (const k of [...this.giftMsgs].slice(0, 1000)) this.giftMsgs.delete(k);
+    }
     if (!e.streakable) return e.repeatCount;
     if (e.groupId) {
-      const key = `${e.userId}|${e.giftId}|${e.groupId}`, prev = this.streaks.get(key) ?? 0;
-      this.streaks.set(key, Math.max(prev, e.repeatCount));
-      if (e.repeatEnd) this.streaks.delete(key);
+      // 終わった連打もしばらく覚えておく（終わりの合図が2回届いても、また数えないように）
+      if (this.streaks.size > 500) for (const [k, s] of this.streaks) if (e.at - s.at > (s.ended ? STREAK_END_MS : STREAK_KEEP_MS)) this.streaks.delete(k);
+      const key = `${e.userId}|${e.giftId}|${e.groupId}`, old = this.streaks.get(key);
+      const prev = old && !(old.ended && e.at - old.at > STREAK_END_MS) ? old.n : 0;
+      const ended = !!e.repeatEnd || !!(prev && old.ended);
+      this.streaks.set(key, { n: Math.max(prev, e.repeatCount), at: ended && prev && old.ended ? old.at : e.at, ended });
       return Math.max(0, e.repeatCount - prev);
     }
     // 連打の番号が無いとき：同じ人・同じギフトの続きかどうかを、個数の進み方と間隔で見分ける
@@ -512,7 +550,6 @@ export class Engine extends EventEmitter {
   }
 
   // ---------- 受信処理 ----------
-  /** 生の通知を受け取る。test=true はテスト送信。 */
   // 名簿を更新する。ID・名前・アイコン・プロフィールが前と変わっていたら、最近の反応にさりげなく印を付ける
   #touchListener(s, e, r) {
     const changes = this.store.touchListener(s.account, e);
@@ -521,6 +558,7 @@ export class Engine extends EventEmitter {
     this.log('info', `✏️ ${r.nickname} さんの${changes.map(c => CHANGE_NAMES[c.field]).join('・')}が変わりました`);
   }
 
+  /** 生の通知を受け取る。test=true はテスト送信。 */
   ingest(type, payload, { test = false, visitor: visitorOverride = null } = {}) {
     const e = normalize(type, payload);
     if (!e) return null;
@@ -555,13 +593,14 @@ export class Engine extends EventEmitter {
       return view;
     }
 
+    let named = null;   // 先に集めておいた日本語名を、このギフトに当てはめた
     const r = { type: e.type, at: e.at, userId: e.userId, nickname: e.nickname, handle: e.handle, avatar: e.avatar, test, dedupe: e.msgId ? `${e.type}:${e.msgId}` : null };
     if (e.type === 'gift') {
       this.#fillGift(e, { test });
       const count = this.#giftCount(e);
       if (!count) return null;
+      if (e.giftIcon) { this.store.saveGiftIcon({ giftId: e.giftId, url: e.giftIcon, name: e.giftName, coins: e.coins, at: e.at }); named = this.#applyPendingName(e.giftId, e.giftIcon); }
       Object.assign(r, { giftId: e.giftId, giftName: e.giftName, giftLabel: this.store.giftLabel(e.giftId, e.giftName), unitCoins: e.coins, count, coins: e.coins * count, giftIcon: e.giftIcon });
-      if (e.giftIcon) { this.store.saveGiftIcon({ giftId: e.giftId, url: e.giftIcon, name: e.giftName, coins: e.coins, at: e.at }); this.#applyPendingName(e.giftId, e.giftIcon); }
       if (e.giftFlags) r.flags = e.giftFlags;
       if (e.random) {
         r.random = 1;
@@ -579,7 +618,7 @@ export class Engine extends EventEmitter {
 
     const stored = { ...r, comment: e.type === 'chat' && this.settings.saveComments ? r.comment : null };
     const eventId = this.store.insertEvent(s.id, stored);
-    if (!eventId) return null; // 重複
+    if (!eventId) { if (named) this.#giftNamesChanged([named]); return null; } // 重複
     r.id = eventId;
 
     // この配信で初めて反応した人の来訪区分（記録を更新する前に判定する）
@@ -640,6 +679,7 @@ export class Engine extends EventEmitter {
       vars,
       counted ? { likesBefore: before.likes, likesAfter: c.likes, coinsBefore: before.coins, coinsAfter: c.coins } : {},
     );
+    if (named) this.#giftNamesChanged([named]);   // 集計の作り直しは、このギフトを記録して数えたあとにする
     return view;
   }
 
@@ -684,18 +724,20 @@ export class Engine extends EventEmitter {
   #giftNamesChanged(added) {
     this.store.set('settings', this.settings);
     this.store.setGiftLabels(this.settings.giftNamesJa);
-    if (this.session) this.#resetCounters({ keepRecent: true }); else this.broadcast({ kind: 'jarReload' });
+    this.recordsChanged();
     this.broadcast({ kind: 'settings', settings: this.publicSettings() });
     this.log('info', `ギフトの日本語名を公式画面から取り込みました：${added.map(a => a.name).join('、')}`);
   }
-  /** 新しくギフト画像が届いたとき、先に集めておいた名前があれば入れる */
+  /** 新しくギフト画像が届いたとき、先に集めておいた名前があれば入れる。入れたら { id, name } を返す（呼んだ側が、記録のあとで #giftNamesChanged を呼ぶ） */
   #applyPendingName(giftId, url) {
     const hash = (String(url).split('/').pop().match(/[0-9a-f]{32}/) ?? [])[0];
-    if (!hash) return;
+    if (!hash) return null;
     const pending = this.store.get('giftNamePending', {}) ?? {};
-    if (!pending[hash]) return;
+    if (!pending[hash]) return null;
     const name = pending[hash]; delete pending[hash]; this.store.set('giftNamePending', pending);
-    if (this.#applyCollectedName(String(giftId), name)) this.#giftNamesChanged([{ id: String(giftId), name }]);
+    if (!this.#applyCollectedName(String(giftId), name)) return null;
+    this.store.setGiftLabels(this.settings.giftNamesJa);
+    return { id: String(giftId), name };
   }
 
   /** ランダムギフトの印・メモを変える（ライブ画面・履歴から） */
@@ -721,7 +763,7 @@ export class Engine extends EventEmitter {
   close() {
     clearTimeout(this.reconnectTimer); clearTimeout(this.rankTimer);
     const conn = this.conn; this.conn = null; conn?.close();
-    if (this.session) this.store.endSession(this.session.id);
+    if (this.session) { this.store.endSession(this.session.id); this.store.deleteSessionIfEmpty(this.session.id); }
     this.session = null;
   }
 }

@@ -6,6 +6,7 @@ import { inspectMessages, giftListOf } from './receive.mjs';
 const EVENTS = { CHAT: 'chat', MEMBER: 'member', FOLLOW: 'follow', GIFT: 'gift', LIKE: 'like', SHARE: 'share', ROOM_USER: 'roomUser', EMOTE: 'emote' };
 const GIFT_LIST_MIN_GAP = 60_000;     // ギフト一覧を取り直す間隔の下限
 const GIFT_LIST_RETRY = 5 * 60_000;   // 取れなかったときにやり直すまで
+const GIFT_LIST_TIMEOUT = 30_000;     // 返事が無いときにあきらめるまで
 
 // BigInt などは postMessage できるが、念のため JSON 化できる形にする
 const plain = v => JSON.parse(JSON.stringify(v, (_k, x) => (typeof x === 'bigint' ? x.toString() : Buffer.isBuffer?.(x) ? undefined : x)));
@@ -21,8 +22,9 @@ async function loadGiftList() {
   const wait = listAt + GIFT_LIST_MIN_GAP - Date.now();
   if (wait > 0) { listTimer ??= setTimeout(() => { listTimer = null; loadGiftList(); }, wait); return; }
   listBusy = true; listAt = Date.now();
-  let gifts = [];
-  try { gifts = giftListOf(await client.fetchAvailableGifts()); } catch {}
+  let gifts = [], timer;
+  try { gifts = giftListOf(await Promise.race([client.fetchAvailableGifts(), new Promise((_, no) => { timer = setTimeout(() => no(new Error('TIMEOUT')), GIFT_LIST_TIMEOUT); })])); } catch {}
+  clearTimeout(timer);
   listBusy = false;
   if (gifts.length) parentPort.postMessage({ kind: 'giftList', gifts });
   else {
