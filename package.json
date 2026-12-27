@@ -1,7 +1,7 @@
 {
   "name": "temalive",
   "productName": "TemaLive",
-  "version": "0.14.3",
+  "version": "0.14.4",
   "private": true,
   "type": "module",
   "description": "TikTok LIVE の記録・目標・OBS連動ツール",
@@ -21,7 +21,7 @@
   },
   "dependencies": {
     "mp4-muxer": "5.2.2",
-    "tiktok-live-connector": "2.5.0",
+    "tiktok-live-connector": "2.6.0",
     "ws": "8.23.1"
   },
   "devDependencies": {

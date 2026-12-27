@@ -20,6 +20,7 @@
 </head>
 <body>
 <div id="root"></div>
+<script src="/overlay/live.js"></script>
 <script>
 const id = new URLSearchParams(location.search).get('id');
 const root = document.getElementById('root');
@@ -56,12 +57,10 @@ function celebrate(goalId) {
   }
 }
 function connect() {
-  const es = new EventSource('/events?role=goal');
-  es.onmessage = e => {
-    const m = JSON.parse(e.data);
+  liveEvents('goal', m => {
     if (m.kind === 'hello' || m.kind === 'goals') render(m.goals);
     if (m.kind === 'goalReached') setTimeout(() => celebrate(m.goalId), 50);
-  };
+  });
 }
 connect();
 </script>

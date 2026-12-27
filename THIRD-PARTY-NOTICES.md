@@ -9,7 +9,7 @@ Electron / Chromium のライセンスはインストール先の LICENSE.electr
 |---|---|---|---|
 | agent-base | 6.0.2 | MIT | git://github.com/TooTallNate/node-agent-base.git |
 | asynckit | 0.4.0 | MIT | https://github.com/alexindigo/asynckit.git |
-| axios | 1.22.0 | MIT | https://github.com/axios/axios.git |
+| axios | 1.23.0 | MIT | https://github.com/axios/axios.git |
 | call-bind-apply-helpers | 1.0.2 | MIT | https://github.com/ljharb/call-bind-apply-helpers.git |
 | combined-stream | 1.0.8 | MIT | git://github.com/felixge/node-combined-stream.git |
 | debug | 4.4.3 | MIT | git://github.com/debug-js/debug.git |
@@ -34,7 +34,8 @@ Electron / Chromium のライセンスはインストール先の LICENSE.electr
 | mime-types | 2.1.35 | MIT | jshttp/mime-types |
 | mp4-muxer | 5.2.2 | MIT | https://github.com/Vanilagy/mp4-muxer.git |
 | ms | 2.1.3 | MIT | vercel/ms |
-| tiktok-live-api-sdk | 0.4.0-beta1 | MIT | https://github.com/EulerStream/Euler-Api-Sdk |
-| tiktok-live-connector | 2.5.0 | AGPL-3.0-only | https://github.com/zerodytrash/TikTok-Live-Connector.git |
+| tiktok-api-sdk | 0.2.1 | MIT | git+https://github.com/EulerStream/TikTok-Api-Sdk.git |
+| tiktok-live-api-sdk | 0.9.2 | MIT | https://github.com/EulerStream/Euler-Api-Sdk |
+| tiktok-live-connector | 2.6.0 | AGPL-3.0-only | https://github.com/zerodytrash/TikTok-Live-Connector.git |
 | typed-emitter | 2.1.0 | MIT | github:andywer/typed-emitter |
-| ws | 8.23.1 | MIT | https://github.com/websockets/ws.git |
+| ws | 8.23.1 / 8.23.4 | MIT | https://github.com/websockets/ws.git |

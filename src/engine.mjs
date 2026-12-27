@@ -77,7 +77,7 @@ export class Engine extends EventEmitter {
     this.conn = null;
     this.status = { state: 'idle', user: '', message: '', since: null, roomTitle: '' };
     this.session = null; this.counters = emptyCounters(); this.gifterSet = new Set(); this.userSet = new Set();
-    this.streaks = new Map(); this.recent = []; this.goalState = {}; this.goalTotals = new Map(); this.goalPast = new Map(); this.reconnectAttempt = 0; this.reconnectTimer = null;
+    this.streaks = new Map(); this.looseStreaks = new Map(); this.warnedGifts = new Set(); this.recent = []; this.goalState = {}; this.goalTotals = new Map(); this.goalPast = new Map(); this.reconnectAttempt = 0; this.reconnectTimer = null;
     this.logs = [];
     this.overlayClientCount = () => 0;
     this.runner = new ActionRunner({ obs, broadcast: m => this.broadcast(m), log: (l, m) => this.log(l, m), overlayClients: () => this.overlayClientCount() });
@@ -313,6 +313,8 @@ export class Engine extends EventEmitter {
     });
     conn.on('event', (type, payload) => { if (this.conn === conn) this.ingest(type, payload); });
     conn.on('warning', code => { if (this.conn === conn) this.log('warn', messageFor(code)); });
+    conn.on('giftList', list => { if (this.conn === conn) this.learnGifts(list); });
+    conn.on('missed', list => { if (this.conn === conn) this.#recordMissed(list); });
     conn.on('failed', code => {
       if (this.conn !== conn) return;
       this.conn = null;
@@ -362,7 +364,7 @@ export class Engine extends EventEmitter {
     if (!this.session) return;
     this.store.endSession(this.session.id);
     this.store.deleteSessionIfEmpty(this.session.id);
-    this.session = null; this.streaks.clear();
+    this.session = null; this.streaks.clear(); this.looseStreaks.clear(); this.warnedGifts.clear();
     this.#resetCounters();
   }
 
@@ -421,6 +423,94 @@ export class Engine extends EventEmitter {
     if (!this.rankTimer) this.rankTimer = setTimeout(() => { this.rankTimer = null; this.broadcast({ kind: 'ranking', ranking: this.rankingView() }); }, 1000);
   }
 
+  // ---------- ギフト一覧・知らないギフト ----------
+  /** TikTokのギフト一覧を覚える。分からないまま記録していたギフトに名前とコイン数を入れ、集計を直す */
+  learnGifts(list) {
+    const first = ![...this.store.catalog.values()].some(g => g.listed);
+    const added = this.store.saveCatalog(list ?? [], { listed: true });
+    if (first && added.length) this.log('info', `ギフト一覧を覚えました（${this.store.catalog.size}種類）`);
+    else if (added.length) this.log('info', `🆕 新しいギフトを${added.length}種類覚えました：${added.slice(0, 5).map(g => `${g.name}（${g.coins.toLocaleString()}コイン）`).join('、')}${added.length > 5 ? ' ほか' : ''}`);
+    const fixed = this.store.resolveUnknownGifts();
+    if (!fixed.length) {
+      // 画像なしで届いていたギフトの画像が一覧で分かったら、ギフト演出を並べ直す
+      const late = this.recent.filter(v => v.type === 'gift' && !v.giftIcon && this.store.catalogGift(v.giftId)?.icon);
+      for (const v of late) v.giftIcon = this.store.catalogGift(v.giftId).icon;
+      if (late.length) this.broadcast({ kind: 'jarReload' });
+      return { added, fixed };
+    }
+    const by = new Map(fixed.map(g => [g.id, g]));
+    for (const v of this.recent) {
+      const g = v.type === 'gift' && v.flags?.unknown ? by.get(String(v.giftId)) : null;
+      if (!g) continue;
+      const unit = v.unitCoins || g.coins;
+      const { unknown, ...flags } = v.flags;
+      Object.assign(v, { giftName: g.name, giftLabel: this.store.giftLabel(g.id, g.name), unitCoins: unit, coins: unit * v.count, giftIcon: v.giftIcon ?? g.icon, flags });
+    }
+    if (this.session) this.#resetCounters({ keepRecent: true }); else this.broadcast({ kind: 'jarReload' });
+    this.log('info', `不明だったギフトの名前とコイン数が分かり、記録を直しました：${fixed.map(g => `${g.name}（${g.coins.toLocaleString()}コイン）×${g.count}`).join('、')}`);
+    return { added, fixed };
+  }
+
+  /** 届いた通知に足りない名前・コイン数・画像・種類を一覧から補う。それでも分からなければ「不明なギフト」として数える */
+  #fillGift(e, { test }) {
+    const g = this.store.catalogGift(e.giftId);
+    if (e.giftType == null && g?.type != null) e.streakable = g.type === 1;
+    const named = !!e.giftName, priced = e.coins > 0;
+    if (!named) e.giftName = g?.name ?? '';
+    if (!priced) e.coins = g?.coins ?? 0;
+    e.giftIcon ??= g?.icon ?? null;
+    // テスト送信の名前や値段は覚えない
+    if (!test && named && priced) this.store.saveCatalog([{ id: e.giftId, name: e.giftName, coins: e.coins, type: e.giftType, icon: e.giftIcon }], { at: e.at });
+    const unknown = !e.giftName || (!e.coins && !g?.listed);
+    if (!e.giftName) e.giftName = `不明なギフト（ID ${e.giftId}）`;
+    if (!unknown || test) return;
+    e.giftFlags = { ...e.giftFlags, unknown: true };
+    if (this.warnedGifts.has(e.giftId)) return;
+    this.warnedGifts.add(e.giftId);
+    this.log('warn', `知らないギフトが届きました：${e.giftName}。個数は数えています。名前とコイン数は、TikTokのギフト一覧で分かりしだい自動で入れます`);
+    this.conn?.refreshGifts?.();
+  }
+
+  /** この通知で増えた個数。連打の途中経過は累計で何度も届くので、前回との差だけを数える */
+  #giftCount(e) {
+    if (!e.streakable) return e.repeatCount;
+    if (e.groupId) {
+      const key = `${e.userId}|${e.giftId}|${e.groupId}`, prev = this.streaks.get(key) ?? 0;
+      this.streaks.set(key, Math.max(prev, e.repeatCount));
+      if (e.repeatEnd) this.streaks.delete(key);
+      return Math.max(0, e.repeatCount - prev);
+    }
+    // 連打の番号が無いとき：同じ人・同じギフトの続きかどうかを、個数の進み方と間隔で見分ける
+    const key = `${e.userId}|${e.giftId}`, old = this.looseStreaks.get(key);
+    const prev = old && e.at - old.at < (e.repeatEnd ? 60_000 : 15_000) ? old : null;
+    if (prev && e.msgId && prev.msgId === e.msgId) return 0;   // 同じ通知の2回目
+    if (e.repeatEnd) this.looseStreaks.delete(key);
+    else this.looseStreaks.set(key, { n: prev && e.repeatCount > 1 ? Math.max(prev.n, e.repeatCount) : e.repeatCount, at: e.at, msgId: e.msgId });
+    if (!prev) return e.repeatCount;
+    if (e.repeatCount > prev.n) return e.repeatCount - prev.n;
+    if (e.repeatEnd) return 0;                                                       // 終わりの合図（個数は数え済み）
+    return e.repeatCount === prev.n || e.repeatCount === 1 ? e.repeatCount : 0;      // 新しく投げ直したもの／遅れて届いた途中経過
+  }
+
+  #recordMissed(list) {
+    if (!this.session || this.session.mode !== 'live') return;
+    for (const m of Array.isArray(list) ? list.slice(0, 200) : []) {
+      if (!m?.method) continue;
+      this.store.addMissed(this.session.id, m);
+      const key = `${m.method}|${m.reason}`;
+      if (m.method !== 'WebcastGiftMessage' && !(m.reason === 'unknown' && /Gift/.test(m.method))) continue;
+      if (this.warnedGifts.has(key)) continue;
+      this.warnedGifts.add(key);
+      this.log('warn', m.reason === 'salvaged' ? 'ギフトの通知の一部が読み取れませんでしたが、読めたところから数えています'
+        : `読み取れないギフトの通知がありました（${m.method}）。「⚙ 設定」の「ギフトの受信状況」に記録しました`);
+    }
+  }
+  /** ギフトの受信状況（設定の画面・不具合の報告用）。リスナーの名前などは含まない */
+  giftDiagnostics() {
+    const c = [...this.store.catalog.values()], updated = this.store.sql('SELECT MAX(updated) AS at FROM gift_catalog WHERE listed=1').get().at;
+    return { catalog: c.filter(g => g.listed).length, learned: c.filter(g => !g.listed).length, updated, unknown: this.store.unknownGifts(), missed: this.store.missedSummary() };
+  }
+
   // ---------- 受信処理 ----------
   /** 生の通知を受け取る。test=true はテスト送信。 */
   // 名簿を更新する。ID・名前・アイコン・プロフィールが前と変わっていたら、最近の反応にさりげなく印を付ける
@@ -467,16 +557,8 @@ export class Engine extends EventEmitter {
 
     const r = { type: e.type, at: e.at, userId: e.userId, nickname: e.nickname, handle: e.handle, avatar: e.avatar, test, dedupe: e.msgId ? `${e.type}:${e.msgId}` : null };
     if (e.type === 'gift') {
-      let count;
-      if (e.streakable) {
-        if (e.groupId) {
-          const key = `${e.userId}|${e.giftId}|${e.groupId}`;
-          const prev = this.streaks.get(key) ?? 0;
-          count = Math.max(0, e.repeatCount - prev);
-          this.streaks.set(key, Math.max(prev, e.repeatCount));
-          if (e.repeatEnd) this.streaks.delete(key);
-        } else count = e.repeatEnd ? e.repeatCount : 0; // 連打の途中経過を区別できないので終了通知だけ数える
-      } else count = e.repeatCount;
+      this.#fillGift(e, { test });
+      const count = this.#giftCount(e);
       if (!count) return null;
       Object.assign(r, { giftId: e.giftId, giftName: e.giftName, giftLabel: this.store.giftLabel(e.giftId, e.giftName), unitCoins: e.coins, count, coins: e.coins * count, giftIcon: e.giftIcon });
       if (e.giftIcon) { this.store.saveGiftIcon({ giftId: e.giftId, url: e.giftIcon, name: e.giftName, coins: e.coins, at: e.at }); this.#applyPendingName(e.giftId, e.giftIcon); }
@@ -536,7 +618,7 @@ export class Engine extends EventEmitter {
           c.coins += r.coins; c.gifts += r.count;
           const g = (c.giftCounts[r.giftId] ??= { id: r.giftId, name: r.giftName, label: r.giftLabel, count: 0 });
           g.count += r.count;
-          if (!this.gifterSet.has(r.userId)) { this.gifterSet.add(r.userId); c.gifters = Math.max(c.gifters, this.gifterSet.size); }
+          if (r.userId && !this.gifterSet.has(r.userId)) { this.gifterSet.add(r.userId); c.gifters = Math.max(c.gifters, this.gifterSet.size); }
         }
       } else if (r.type === 'like') c.likes += r.count;
       else if (r.type === 'follow') c.follows++;

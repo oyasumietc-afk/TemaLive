@@ -1,4 +1,4 @@
-// ローカルHTTPサーバー：管理画面・OBS用オーバーレイ・API・リアルタイム通知(SSE)
+// ローカルHTTPサーバー：管理画面・OBS用オーバーレイ・API・リアルタイム通知（WebSocket。更新前から開いたままの画面には SSE）
 import http from 'node:http';
 import { readFile, stat, readdir, mkdir, unlink, rename } from 'node:fs/promises';
 import { createReadStream, createWriteStream } from 'node:fs';
@@ -12,6 +12,7 @@ import { GOAL_METRICS } from './goals.mjs';
 import { TRIGGER_EVENTS, ACTION_TYPES } from './triggers.mjs';
 import { MEDIA_EXT, safeMediaName, exportBundle, importBundle } from './portable.mjs';
 import { readFileSync } from 'node:fs';
+import { WebSocketServer } from 'ws';
 import { createUpdateChecker } from './update.mjs';
 import { createGiftIconCache } from './gifticons.mjs';
 import { GiftClips, PENDING_NAME } from './clips.mjs';
@@ -51,7 +52,9 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
   let decoRank = false;   // 季節の演出に飾りランキングを出しているか
 
   engine.overlayClientCount = () => [...clients].filter(c => c.role === 'alerts').length;
-  const send = (c, msg) => { try { c.res.write(`data: ${JSON.stringify(msg)}\n\n`); } catch {} };
+  const send = (c, msg) => { try { if (c.ws) c.ws.send(JSON.stringify(msg)); else c.res.write(`data: ${JSON.stringify(msg)}\n\n`); } catch {} };
+  const roleOf = url => { const r = url.searchParams.get('role'); return ['alerts', 'goal', 'feed', 'ranking', 'jar', 'deco'].includes(r) ? r : 'dashboard'; };
+  const welcome = c => { clients.add(c); send(c, { kind: 'hello', status: engine.publicStatus(), goals: engine.goalViews(), counters: engine.counters, obs: obs.status(), ranking: engine.rankingView(), decoRank }); };
   engine.on('broadcast', msg => { for (const c of clients) if (c.role === 'dashboard' || ['goals', 'goalReached', 'alert', 'event', 'counters', 'ranking', 'jarReload', 'decoRank'].includes(msg.kind)) send(c, msg); });
   obs.on('status', s => engine.broadcast({ kind: 'obs', obs: s }));
   // 新しい版のお知らせ（配布先が決まっているときだけ、起動して少ししてから・6時間ごとに確かめる）
@@ -216,7 +219,8 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
     if (p === '/api/random' && m === 'GET') return json(res, engine.randomState(url.searchParams.get('session') || undefined));
     if (seg[0] === 'events' && seg[1] && seg[2] === 'random' && m === 'POST') { const b = await body(req); return json(res, engine.setRandom(seg[1], { random: b.random === undefined ? undefined : !!b.random, memo: b.memo })); }
     if (p === '/api/jar/clear' && m === 'POST') { engine.clearJar(); return json(res, { ok: true }); }
-    if (p === '/api/gifts' && m === 'GET') return json(res, store.knownGifts());
+    if (p === '/api/gifts' && m === 'GET') return json(res, url.searchParams.get('unseen') === '1' ? store.unseenGifts() : store.knownGifts());
+    if (p === '/api/gifts/status' && m === 'GET') return json(res, { version: APP_VERSION, ...engine.giftDiagnostics() });
     if (p === '/api/export' && m === 'GET') {
       const bundle = await exportBundle({ engine, mediaDir, includeMedia: url.searchParams.get('media') === '1', appVersion: APP_VERSION });
       const name = `livedeck-settings-${new Date().toISOString().slice(0, 10)}.json`;
@@ -260,9 +264,8 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
       if (p.startsWith('/api/')) return await api(req, res, url);
       if (p === '/events') {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
-        const c = { res, role: ['alerts', 'goal', 'feed', 'ranking', 'jar', 'deco'].includes(url.searchParams.get('role')) ? url.searchParams.get('role') : 'dashboard' };
-        clients.add(c);
-        send(c, { kind: 'hello', status: engine.publicStatus(), goals: engine.goalViews(), counters: engine.counters, obs: obs.status(), ranking: engine.rankingView(), decoRank });
+        const c = { res, role: roleOf(url) };
+        welcome(c);
         const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 20000);
         req.on('close', () => { clearInterval(ping); clients.delete(c); });
         return;
@@ -303,12 +306,31 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
     }
   });
 
+  // 知らせの WebSocket。画面をいくつ開いても、画像や音の読み込みを止めない（理由は public/overlay/live.js）
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 });
+  server.on('upgrade', (req, socket, head) => {
+    socket.on('error', () => {});
+    const { host = '', origin } = req.headers;
+    let url = null; try { url = new URL(req.url, `http://${host}`); } catch {}
+    // このアプリの画面からの接続だけを受ける（ほかのサイトのページからはつながせない）
+    if (!allowedHosts.has(host) || url?.pathname !== '/events' || (origin && ![...allowedHosts].some(h => origin === `http://${h}`))) return socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    wss.handleUpgrade(req, socket, head, ws => {
+      const c = { ws, role: roleOf(url) };
+      let alive = true;
+      const ping = setInterval(() => { if (!alive) return ws.terminate(); alive = false; ws.ping(); }, 20000);
+      ws.on('pong', () => { alive = true; });
+      ws.on('error', () => {});
+      ws.on('close', () => { clearInterval(ping); clients.delete(c); });
+      welcome(c);
+    });
+  });
+
   await new Promise((ok, fail) => { server.once('error', fail); server.listen(port, host, ok); });
   return {
     url: `http://127.0.0.1:${port}/`, port, store, engine, obs, updates, clips,
     async close() {
       updates.stop(); clips.close(); engine.close(); obs.disconnect();
-      for (const c of clients) { try { c.res.end(); } catch {} }
+      for (const c of clients) { try { if (c.ws) c.ws.terminate(); else c.res.end(); } catch {} }
       await new Promise(r => server.close(r));
       store.close();
     },

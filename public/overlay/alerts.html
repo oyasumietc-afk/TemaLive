@@ -20,6 +20,7 @@
 <body>
 <div id="texts"></div>
 <div id="hint">TemaLive アラート画面（この表示は数秒で消えます）</div>
+<script src="/overlay/live.js"></script>
 <script>
 setTimeout(() => document.getElementById('hint').remove(), 5000);
 const ended = playId => fetch('/api/overlay/ended', { method: 'POST', headers: { 'x-livedeck': '1', 'content-type': 'application/json' }, body: JSON.stringify({ playId }) }).catch(() => {});
@@ -50,13 +51,11 @@ function playMedia(m) {
 }
 
 function connect() {
-  const es = new EventSource('/events?role=alerts');
-  es.onmessage = e => {
-    const m = JSON.parse(e.data);
+  liveEvents('alerts', m => {
     if (m.kind !== 'alert') return;
     if (m.mode === 'text') showText(m);
     if (m.mode === 'media') playMedia(m);
-  };
+  });
 }
 connect();
 </script>

@@ -56,12 +56,14 @@ const field = (label, input, hint) => el('label', { class: 'field' }, label, inp
 // 見えない文字だけの名前は @ID で代用する（古い記録用。新しい記録は受信時に置き換え済み）
 const isBlankName = n => !String(n ?? '').replace(/[\s\u00AD\u115F\u1160\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFF]/g, '');
 const nm = (name, handle) => (isBlankName(name) ? (handle ? '@' + handle : '（名前なし）') : name);
-/** 「届いたギフトから追加」：選ぶと入力欄にカンマ区切りで足す */
+/** 「ギフトの一覧から追加」：選ぶと入力欄にカンマ区切りで足す。まだ届いていないギフト（新しいギフトなど）も選べる */
 function giftPicker(input, { onPick } = {}) {
-  const sel = el('select', { style: 'max-width:260px' }, el('option', { value: '' }, '届いたギフトから追加…'));
-  api('/api/gifts').then(list => {
-    if (!list.length) { sel.replaceChildren(el('option', { value: '' }, '（まだギフトの記録がありません）')); return; }
-    sel.append(list.map(g => el('option', { value: g.label || g.name || g.id }, `${g.label ? `${g.label}・${g.name}` : g.name || '（名前なし）'}（${fmt(g.coins)}コイン・ID ${g.id}）${g.excluded ? '・集計外' : ''}`)));
+  const sel = el('select', { style: 'max-width:260px' }, el('option', { value: '' }, 'ギフトの一覧から追加…'));
+  Promise.all([api('/api/gifts'), api('/api/gifts?unseen=1')]).then(([list, unseen]) => {
+    if (!list.length && !unseen.length) { sel.replaceChildren(el('option', { value: '' }, '（まだギフトの記録がありません）')); return; }
+    const opt = g => el('option', { value: /^不明なギフト/.test(g.name ?? '') ? g.label || g.id : g.label || g.name || g.id }, `${g.label ? `${g.label}・${g.name}` : g.name || '（名前なし）'}（${fmt(g.coins)}コイン・ID ${g.id}）${g.excluded ? '・集計外' : ''}`);
+    if (list.length) sel.append(el('optgroup', { label: '届いたことのあるギフト' }, list.map(opt)));
+    if (unseen.length) sel.append(el('optgroup', { label: 'まだ届いていないギフト（コインの少ない順）' }, unseen.map(opt)));
   }).catch(() => {});
   sel.onchange = () => {
     const v = sel.value; sel.value = '';
@@ -119,9 +121,7 @@ async function load() {
 }
 
 function connectEvents() {
-  const es = new EventSource('/events');
-  es.onmessage = ev => {
-    const m = JSON.parse(ev.data);
+  window.liveEvents('dashboard', m => {
     switch (m.kind) {
       case 'status': S.status = m.status; S.queue = m.status.queue; renderNav(); if (S.tab === 'live') { renderConn(); } break;
       case 'counters': S.counters = m.counters; if (m.recent) S.recent = m.recent; if (S.tab === 'live') { renderStats(); if (m.recent) renderFeed(); } break;
@@ -146,8 +146,7 @@ function connectEvents() {
         break;
       case 'hello': break;
     }
-  };
-  es.onerror = () => { $('#navTiktok').textContent = '再接続中…'; };
+  }, () => { $('#navTiktok').textContent = '再接続中…'; });
 }
 
 function renderNav() {
@@ -1123,6 +1122,7 @@ function renderSettings() {
       overlay('いいねランキング', '/overlay/ranking?by=likes&max=5'),
       el('div', { class: 'small muted' }, 'このアプリを起動している間だけ表示されます。目標ごとのURLは「🎯 目標」にあります。')),
     giftNamesCard(),
+    giftStatusCard(),
     excludeCard(),
     welcomeCard(),
     portableCard(),
@@ -1312,6 +1312,36 @@ function giftNamesCard() {
         S.settings = await api('/api/settings', { method: 'POST', body: { giftNamesJa } });
         toast('日本語名を保存しました'); renderSettings();
       }) }, '保存')));
+}
+
+/** ギフトの受信状況：覚えているギフトの数、名前の分からないギフト、受け取れなかった通知 */
+const MISS_REASON = { decode: '読み取れなかった', salvaged: '一部だけ読めた（数えています）', unknown: '知らない種類', unused: '数えていない種類', convert: '変換できなかった' };
+function giftStatusCard() {
+  const box = el('div', { class: 'muted' }, '読み込み中…');
+  let data = null;
+  api('/api/gifts/status').then(d => {
+    data = d; box.className = '';
+    const lost = d.missed.filter(m => m.method === 'WebcastGiftMessage' || (m.reason === 'unknown' && /Gift/.test(m.method)));
+    box.replaceChildren(
+      el('div', { style: 'margin:6px 0' }, d.catalog ? `覚えているギフト：${fmt(d.catalog + d.learned)}種類（一覧の最後の変化 ${dateTime(d.updated)}）` : 'ギフト一覧はまだありません。次に配信へ接続したときに自動で取ります。'),
+      d.unknown.length
+        ? el('div', {}, el('b', {}, '名前かコイン数がまだ分からないギフト'), el('table', {}, el('tr', {}, el('th', {}, 'ギフト'), el('th', { class: 'num' }, '個数'), el('th', {}, '最後に届いた日時')),
+          d.unknown.map(g => el('tr', {}, el('td', {}, g.name), el('td', { class: 'num' }, fmt(g.count)), el('td', { class: 'small' }, dateTime(g.last))))))
+        : el('div', { class: 'small muted' }, '名前かコイン数の分からないギフトはありません。'),
+      el('div', { class: 'small', style: 'margin-top:6px' }, lost.length ? `最近30日に、読み取りに問題のあったギフトの通知：${fmt(lost.reduce((a, m) => a + m.count, 0))}件` : '最近30日に、読み取れなかったギフトの通知はありません。'),
+      d.missed.length ? el('details', { style: 'margin-top:6px' }, el('summary', { class: 'small' }, `使わなかった通知の種類（${d.missed.length}）`),
+        el('table', {}, el('tr', {}, el('th', {}, '種類'), el('th', {}, '理由'), el('th', { class: 'num' }, '件数'), el('th', {}, '最後の日時')),
+          d.missed.map(m => el('tr', {}, el('td', { class: 'small' }, m.method), el('td', { class: 'small' }, MISS_REASON[m.reason] ?? m.reason), el('td', { class: 'num' }, fmt(m.count)), el('td', { class: 'small' }, dateTime(m.last)))))) : null);
+  }).catch(() => { box.textContent = '読み込めませんでした'; });
+  const report = () => [`TemaLive ${data.version} ギフトの受信状況（${dateTime(Date.now())}）`,
+    `覚えているギフト: 一覧 ${data.catalog} / 届いて覚えた ${data.learned} / 最後の変化 ${data.updated ? dateTime(data.updated) : 'なし'}`,
+    '不明なギフト:', ...(data.unknown.length ? data.unknown.map(g => `- ID ${g.id} ×${g.count} 最後 ${dateTime(g.last)}`) : ['- なし']),
+    '使わなかった通知（30日）:', ...(data.missed.length ? data.missed.map(m => `- ${m.method} ${m.reason} ${m.count}件 最後 ${dateTime(m.last)}${m.shape ? ` [${m.shape}]` : ''}`) : ['- なし'])].join('\n');
+  return el('div', { class: 'card', id: 'giftStatusCard' }, el('h2', {}, '🎁 ギフトの受信状況'),
+    hint('新しいギフトは自動で覚えます。知らないギフトが届いても、個数は数えます。', 'newgifts'),
+    box,
+    el('div', { class: 'row', style: 'margin-top:8px' }, el('span', { class: 'grow small muted' }, 'ギフトが抜けるときは、この内容を配布元に送ってください（リスナーの名前などは入りません）。'),
+      el('button', { class: 'btn', onclick: () => (data ? copy(report()) : toast('読み込み中です')) }, '報告用にコピー')));
 }
 
 function excludeCard() {

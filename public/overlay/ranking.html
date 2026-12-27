@@ -21,6 +21,7 @@
 </head>
 <body>
 <div id="box"><div id="title"></div><div id="rows"></div></div>
+<script src="/overlay/live.js"></script>
 <script>
 // ?by=coins（コイン）| likes（いいね）&max=5&title=…&hideEmpty=1
 const q = new URLSearchParams(location.search);
@@ -51,8 +52,7 @@ function render(ranking) {
   }));
   last = next;
 }
-const es = new EventSource('/events?role=ranking');
-es.onmessage = ev => { const m = JSON.parse(ev.data); if (m.kind === 'hello' || m.kind === 'ranking') render(m.ranking); };
+liveEvents('ranking', m => { if (m.kind === 'hello' || m.kind === 'ranking') render(m.ranking); });
 </script>
 </body>
 </html>

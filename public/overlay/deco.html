@@ -10,6 +10,7 @@
 </head>
 <body>
 <canvas id="c"></canvas>
+<script src="/overlay/live.js"></script>
 <script>
 // 季節の演出：投げられたギフトが、ドット絵の飾りとして季節のオブジェに飾られていく。
 // 中身は「ギフトが積み重なる演出」（瓶）と同じ記録を使う。瓶を空にすると、こちらも空になる。
@@ -800,29 +801,13 @@ let resizeTimer = 0;
 window.addEventListener('resize', () => { layout(); clearTimeout(resizeTimer); resizeTimer = setTimeout(reload, 200); });
 
 // ---------- ギフトの画像（ドット風にする） ----------
-const images = new Map(), pixCache = new Map();
-function imageFor(url) {
-  if (!url || !/^https:\/\//.test(url)) return null;
-  if (!images.has(url)) {
-    const im = new Image();
-    im.referrerPolicy = 'no-referrer';
-    // ふちを整えるには画素を読む許可（CORS）が要る。許可が無い画像は、そのまま読み直す
-    im.crossOrigin = 'anonymous';
-    // まずアプリが用意した小さな写し（同じ場所から出すので画素も読める）。取れなければ元の画像
-    im.onerror = () => {
-      if (!im.triedOriginal) { im.triedOriginal = true; im.src = url; }
-      else if (im.crossOrigin) { im.crossOrigin = null; im.removeAttribute('crossorigin'); im.src = url; }
-      else im.failed = true;
-    };
-    im.src = '/gift-icon?s=256&u=' + encodeURIComponent(url);
-    images.set(url, im);
-  }
-  return images.get(url);
-}
+const pixCache = new Map();
+// ふちを整えるには画素を読む許可（CORS）が要る
+const imageFor = url => iconImage(url, { cors: true });
 // dots ドット四方に縮めた絵（PIXEL のとき）。読み込み前は null
 function sprite(url, dots) {
   const im = imageFor(url);
-  if (!im || im.failed || !im.complete || !im.naturalWidth) return null;
+  if (!im || !im.complete || !im.naturalWidth) return null;
   if (!PIXEL) return im;
   const key = url + '|' + dots;
   let c = pixCache.get(key);
@@ -1113,9 +1098,7 @@ function frame(now) {
 layout();
 requestAnimationFrame(frame);
 
-const es = new EventSource('/events?role=deco');
-es.onmessage = ev => {
-  const m = JSON.parse(ev.data);
+liveEvents('deco', m => {
   if (m.kind === 'hello' || m.kind === 'jarReload') reload();
   else if (m.kind === 'event' && m.event?.type === 'gift') {
     const e = m.event;
@@ -1123,7 +1106,7 @@ es.onmessage = ev => {
     enqueue({ giftId: e.giftId, giftName: e.giftName, giftLabel: e.giftLabel, unitCoins: e.unitCoins, icon: e.giftIcon, userId: e.userId, nickname: e.nickname, handle: e.handle }, e.count || 1);
   } else if (m.kind === 'decoRank') showRank = !!m.show;
   if (m.kind === 'hello' && typeof m.decoRank === 'boolean' && q.get('rank') !== '1') showRank = m.decoRank;
-};
+});
 </script>
 </body>
 </html>

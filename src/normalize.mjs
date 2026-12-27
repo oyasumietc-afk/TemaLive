@@ -85,12 +85,16 @@ export function normalize(type, p = {}, now = Date.now()) {
   if (type === 'gift') {
     const g = p.gift ?? {}, x = p.extendedGiftInfo ?? {};
     e.giftId = firstId(p.giftId, g.id, x.id);
+    e.giftName = text(g.name || x.name || p.giftName || '', 60).trim();   // 空のときは engine がギフト一覧から補う
+    if (!e.giftId && e.giftName) e.giftId = 'name:' + e.giftName;
     if (!e.giftId) return null;
-    e.giftName = text(g.name || x.name || p.giftName || 'ギフト', 60);
     e.coins = num(g.diamondCount || x.diamond_count || x.diamondCount || p.diamondCount, 1e7) || 0; // 1個あたり
     e.repeatCount = num(p.repeatCount ?? 1, 1e6) || 1;
     // type 1 = 連打（コンボ）できるギフト。途中経過が累計値で何度も届く。
-    e.streakable = Number(g.type ?? x.type ?? p.giftType) === 1;
+    // 種類が分からないときも「連打できる」とみなす（増えた分だけ数えるので、1個ずつのギフトでも正しく数えられる）
+    const gt = g.type ?? x.type ?? p.giftType;
+    e.giftType = gt == null ? null : Number(gt);
+    e.streakable = e.giftType == null || e.giftType === 1;
     e.groupId = id(p.groupId);
     e.repeatEnd = Number(p.repeatEnd) === 1 || p.repeatEnd === true;
     e.toUserId = firstId(p.toUser?.id, p.toUserId);
@@ -103,6 +107,7 @@ export function normalize(type, p = {}, now = Date.now()) {
     const bubble = text(g.randomEffectInfo?.randomGiftBubble?.displayText || g.randomEffectInfo?.randomGiftPanelBanner?.displayText || '', 100);
     e.random = g.isRandomGift === true || g.isBoxGift === true || inBox.length > 0 || hasValue(g.randomEffectInfo);
     const flags = {};
+    if (p.salvaged) flags.salvaged = true;   // 部品が読めなかった通知から拾ったもの
     if (g.isRandomGift) flags.isRandomGift = true;
     if (g.isBoxGift) flags.isBoxGift = true;
     if (Number(g.giftSubType)) flags.giftSubType = Number(g.giftSubType);
@@ -121,6 +126,6 @@ export function normalize(type, p = {}, now = Date.now()) {
   if (type === 'emote') { e.emotes = emotesOf(p.emoteList ?? p.emotes); if (!e.emotes.length) return null; }
   if (type === 'roomUser') e.viewers = num(p.total ?? p.viewerCount, 1e9);
   if (type === 'roomUser') { e.userId = ''; e.nickname = ''; e.handle = ''; }
-  if (type !== 'roomUser' && !e.userId) return null;
+  if (type !== 'roomUser' && type !== 'gift' && !e.userId) return null;   // ギフトは、送った人が分からなくても数える
   return e;
 }

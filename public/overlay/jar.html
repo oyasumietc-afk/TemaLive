@@ -10,6 +10,7 @@
 </head>
 <body>
 <canvas id="c"></canvas>
+<script src="/overlay/live.js"></script>
 <script>
 // 投げられたギフトの画像が容器の中に落ちて積み重なる演出。
 // ?shape=pot（壺）| bowl（金魚鉢）| jar（瓶）| tank（水槽）| none（容器なし・画面の下に積もる）
@@ -107,19 +108,7 @@ window.addEventListener('resize', () => { layout(); clearTimeout(resizeTimer); r
 layout();
 
 // ---------- 画像 ----------
-const images = new Map();
-function imageFor(url) {
-  if (!url || !/^https:\/\//.test(url)) return null;
-  if (!images.has(url)) {
-    const img = new Image();
-    img.referrerPolicy = 'no-referrer';
-    // まずアプリが用意した小さな写し（数MBある画像もあるため）。取れなければ元の画像
-    img.onerror = () => { if (!img.triedOriginal) { img.triedOriginal = true; img.src = url; } else img.failed = true; };
-    img.src = '/gift-icon?s=256&u=' + encodeURIComponent(url);
-    images.set(url, img);
-  }
-  return images.get(url);
-}
+const imageFor = url => iconImage(url);
 const PALETTE = ['#ff6b9a', '#ffb347', '#7bdff2', '#b8f2a1', '#c3a6ff', '#ffd166', '#f78fb3'];
 const colorFor = name => PALETTE[[...String(name)].reduce((h, c) => (h * 31 + c.codePointAt(0)) >>> 0, 7) % PALETTE.length];
 const nameOf = item => item.giftLabel || item.giftName || '?';
@@ -366,7 +355,7 @@ function drawBody(b, now) {
   if (b.dying) scale = Math.max(0, 1 - (now - b.dying) / 400);
   if (scale <= 0) return;
   ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(b.a); ctx.scale(scale, scale);
-  if (b.img && b.img.complete && b.img.naturalWidth && !b.img.failed) {
+  if (b.img && b.img.complete && b.img.naturalWidth) {
     ctx.drawImage(b.img, -b.r, -b.r, b.r * 2, b.r * 2);
   } else {
     ctx.fillStyle = b.color; ctx.beginPath(); ctx.arc(0, 0, b.r, 0, Math.PI * 2); ctx.fill();
@@ -437,16 +426,14 @@ function frame(now) {
 }
 requestAnimationFrame(frame);
 
-const es = new EventSource('/events?role=jar');
-es.onmessage = ev => {
-  const m = JSON.parse(ev.data);
+liveEvents('jar', m => {
   if (m.kind === 'hello' || m.kind === 'jarReload') reload();
   else if (m.kind === 'event' && m.event?.type === 'gift') {
     const e = m.event;
     if (e.excluded || (e.test && e.sessionMode !== 'test' && !SHOW_TEST)) return;
     enqueue({ giftId: e.giftId, giftName: e.giftName, giftLabel: e.giftLabel, unitCoins: e.unitCoins, icon: e.giftIcon }, e.count || 1);
   }
-};
+});
 </script>
 </body>
 </html>

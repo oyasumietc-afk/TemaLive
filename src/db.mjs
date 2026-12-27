@@ -23,7 +23,7 @@ const TOTALS = `
   COALESCE(SUM(e.type='share'),0) AS shares,
   COALESCE(SUM(e.type='chat'),0) AS comments,
   COALESCE(SUM(e.type='member'),0) AS joins,
-  COUNT(DISTINCT CASE WHEN ${GIFT} THEN e.user_id END) AS gifters,
+  COUNT(DISTINCT CASE WHEN ${GIFT} AND e.user_id<>'' THEN e.user_id END) AS gifters,
   COUNT(DISTINCT CASE WHEN e.user_id<>'' THEN e.user_id END) AS users`;
 
 export class Store {
@@ -83,6 +83,10 @@ export class Store {
       CREATE INDEX IF NOT EXISTS profile_changes_user ON profile_changes(account, user_id, at);
       CREATE TABLE IF NOT EXISTS emote_log(account TEXT NOT NULL, user_id TEXT NOT NULL, session INTEGER, at INTEGER NOT NULL, emote_id TEXT NOT NULL, scene TEXT, image TEXT, src TEXT, dedupe TEXT UNIQUE);
       CREATE INDEX IF NOT EXISTS emote_log_user ON emote_log(account, user_id, emote_id);`);
+    // ギフト一覧（TikTokから取ったもの・届いたギフトから覚えたもの）と、受け取れなかった通知の種類・件数（名前などの中身は残さない）
+    this.db.exec(`CREATE TABLE IF NOT EXISTS gift_catalog(gift_id TEXT PRIMARY KEY, name TEXT NOT NULL, coins INTEGER NOT NULL DEFAULT 0, type INTEGER, icon TEXT, listed INTEGER NOT NULL DEFAULT 0, first_seen INTEGER, updated INTEGER);
+      CREATE TABLE IF NOT EXISTS missed_messages(session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, method TEXT NOT NULL, reason TEXT NOT NULL, shape TEXT DEFAULT '', count INTEGER NOT NULL DEFAULT 0, first INTEGER, last INTEGER, PRIMARY KEY(session, method, reason));`);
+    this.catalog = new Map(this.sql('SELECT gift_id AS id, name, coins, type, icon, listed FROM gift_catalog').all().map(g => [g.id, { ...g }]));
     if (!lcols.has('follow_since')) this.backfillListenerDates();
     this.db.exec(`PRAGMA user_version=${SCHEMA_VERSION};`);
     // 前回終了時に開いたままのセッションを閉じる
@@ -257,7 +261,7 @@ export class Store {
     if (!session) return null;
     const totals = this.sessionTotals(id);
     const topGifters = this.sql(`SELECT e.user_id AS userId, MAX(e.nickname) AS nickname, MAX(l.handle) AS handle, SUM(e.coins) AS coins, SUM(e.count) AS gifts
-      FROM events e JOIN sessions s ON s.id=e.session LEFT JOIN listeners l ON l.account=s.account AND l.user_id=e.user_id WHERE e.session=? AND ${GIFT} AND ${COUNTED}
+      FROM events e JOIN sessions s ON s.id=e.session LEFT JOIN listeners l ON l.account=s.account AND l.user_id=e.user_id WHERE e.session=? AND e.user_id<>'' AND ${GIFT} AND ${COUNTED}
       GROUP BY e.user_id ORDER BY coins DESC, gifts DESC LIMIT 50`).all(id);
     const topLikers = this.sql(`SELECT e.user_id AS userId, MAX(e.nickname) AS nickname, MAX(l.handle) AS handle, SUM(e.count) AS likes
       FROM events e JOIN sessions s ON s.id=e.session LEFT JOIN listeners l ON l.account=s.account AND l.user_id=e.user_id WHERE e.session=? AND e.type='like' AND ${COUNTED}
@@ -358,6 +362,69 @@ export class Store {
         SELECT 1 FROM events x JOIN sessions sx ON sx.id=x.session WHERE x.user_id=e.user_id AND x.session<>e.session AND sx.mode='live' AND sx.account=? AND x.test=0)`).get(id, session.account).n;
   }
 
+  // ---------- ギフト一覧 ----------
+  catalogGift(id) { return this.catalog.get(String(id ?? '')) ?? null; }
+  /**
+   * ギフトの名前・コイン数・種類・画像を覚える。listed=true は TikTok の一覧から（値段0も正しい値として扱う）。
+   * @returns {object[]} 初めて覚えたギフト
+   */
+  saveCatalog(list, { listed = false, at = Date.now() } = {}) {
+    const added = [], changed = [];
+    for (const g of list) {
+      const id = String(g.id ?? ''), old = this.catalog.get(id);
+      if (!id || !g.name) continue;
+      const next = { id, name: g.name, coins: g.coins || (listed ? 0 : old?.coins ?? 0), type: g.type ?? old?.type ?? null, icon: g.icon ?? old?.icon ?? null, listed: listed || old?.listed ? 1 : 0 };
+      if (!old) added.push(next);
+      // 画像のURLは毎回変わる署名が付くので、画像だけの違いでは書き直さない
+      if (!old || old.name !== next.name || old.coins !== next.coins || old.type !== next.type || !old.icon !== !next.icon || old.listed !== next.listed) changed.push(next);
+    }
+    if (!changed.length) return added;
+    const st = this.sql(`INSERT INTO gift_catalog(gift_id,name,coins,type,icon,listed,first_seen,updated) VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(gift_id) DO UPDATE SET name=excluded.name, coins=excluded.coins, type=excluded.type, icon=excluded.icon, listed=excluded.listed, updated=excluded.updated`);
+    this.db.exec('BEGIN');
+    try {
+      for (const g of changed) st.run(g.id, g.name, g.coins, g.type, g.icon, g.listed, at, at);
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    for (const g of changed) this.catalog.set(g.id, g);
+    return added;
+  }
+  /** 名前かコイン数が分からないまま記録したギフト（IDごと） */
+  unknownGifts() {
+    return this.sql(`SELECT gift_id AS id, MAX(gift_name) AS name, MAX(unit_coins) AS coins, SUM(count) AS count, MAX(at) AS last FROM events
+      WHERE type='gift' AND flags LIKE '%"unknown":true%' GROUP BY gift_id ORDER BY last DESC`).all();
+  }
+  /** 分からないまま記録したギフトに、一覧で分かった名前とコイン数を入れる。直したギフトを返す */
+  resolveUnknownGifts() {
+    const done = [];
+    for (const u of this.unknownGifts()) {
+      const g = this.catalogGift(u.id);
+      if (!g || (!g.coins && !g.listed)) continue;
+      this.sql(`UPDATE events SET gift_name=?, unit_coins=CASE WHEN unit_coins>0 THEN unit_coins ELSE ? END, coins=count*(CASE WHEN unit_coins>0 THEN unit_coins ELSE ? END), flags=NULLIF(json_remove(flags,'$.unknown'),'{}')
+        WHERE type='gift' AND gift_id=? AND flags LIKE '%"unknown":true%'`).run(g.name, g.coins, g.coins, String(u.id));
+      const icon = this.sql('SELECT url FROM gift_icons WHERE gift_id=?').get(String(u.id))?.url ?? g.icon;
+      if (icon) this.saveGiftIcon({ giftId: u.id, url: icon, name: g.name, coins: g.coins });
+      done.push({ ...g, count: u.count });
+    }
+    return done;
+  }
+  /** 一覧にあって、まだ届いたことのないギフト（トリガー・目標で先に選べるように） */
+  unseenGifts() {
+    const seen = new Set(this.sql("SELECT DISTINCT gift_id AS id FROM events WHERE type='gift'").all().map(r => String(r.id)));
+    return [...this.catalog.values()].filter(g => g.listed && !seen.has(g.id)).sort((a, b) => a.coins - b.coins || a.name.localeCompare(b.name))
+      .map(g => ({ id: g.id, name: g.name, coins: g.coins, label: this.giftLabels.get(g.id) ?? null }));
+  }
+  // ---------- 受け取れなかった通知 ----------
+  addMissed(sessionId, { method, reason, shape = '', count = 1 }, at = Date.now()) {
+    this.sql(`INSERT INTO missed_messages(session,method,reason,shape,count,first,last) VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(session,method,reason) DO UPDATE SET count=count+excluded.count, last=excluded.last, shape=CASE WHEN length(excluded.shape)>length(shape) THEN excluded.shape ELSE shape END`)
+      .run(sessionId, String(method).slice(0, 80), String(reason).slice(0, 20), String(shape).slice(0, 400), Math.max(1, Number(count) || 1), at, at);
+  }
+  missedSummary({ days = 30 } = {}) {
+    return this.sql(`SELECT method, reason, SUM(count) AS count, COUNT(DISTINCT session) AS sessions, MIN(first) AS first, MAX(last) AS last, MAX(shape) AS shape
+      FROM missed_messages WHERE last>=? GROUP BY method, reason ORDER BY count DESC`).all(Date.now() - days * 86400000);
+  }
+
   /** ギフト画像のURLを覚えておく（瓶の演出を作り直すときに使う） */
   saveGiftIcon({ giftId, url, name, coins, at = Date.now() }) {
     if (!giftId || !url) return;
@@ -373,9 +440,9 @@ export class Store {
   giftIconByName(name) { return this.sql('SELECT * FROM gift_icons WHERE lower(name)=lower(?) ORDER BY updated DESC LIMIT 1').get(String(name ?? '')) ?? null; }
   /** 瓶の演出に入れるギフト（数える対象のみ。since 以降。新しい順に limit 件を古い順で返す） */
   jarItems(sessionId, { since = 0, limit = 1000 } = {}) {
-    return this.sql(`SELECT * FROM (SELECT e.at, e.gift_id AS giftId, e.gift_name AS giftName, ld_label(e.gift_id, e.gift_name) AS giftLabel, e.unit_coins AS unitCoins, e.count, i.url AS icon,
+    return this.sql(`SELECT * FROM (SELECT e.at, e.gift_id AS giftId, e.gift_name AS giftName, ld_label(e.gift_id, e.gift_name) AS giftLabel, e.unit_coins AS unitCoins, e.count, COALESCE(i.url, g.icon) AS icon,
         e.user_id AS userId, e.nickname, l.handle
-        FROM events e JOIN sessions s ON s.id=e.session LEFT JOIN gift_icons i ON i.gift_id=e.gift_id LEFT JOIN listeners l ON l.account=s.account AND l.user_id=e.user_id
+        FROM events e JOIN sessions s ON s.id=e.session LEFT JOIN gift_icons i ON i.gift_id=e.gift_id LEFT JOIN gift_catalog g ON g.gift_id=e.gift_id LEFT JOIN listeners l ON l.account=s.account AND l.user_id=e.user_id
         WHERE e.session=? AND ${GIFT} AND ${COUNTED} AND e.at>=? ORDER BY e.at DESC, e.id DESC LIMIT ?) ORDER BY at`).all(sessionId, since, limit);
   }
   latestSession(account, mode = 'live') {

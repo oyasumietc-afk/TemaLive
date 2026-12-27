@@ -10,12 +10,12 @@ export const CONNECT_MESSAGES = {
   InvalidUniqueIdError: 'ユーザー名の形式が正しくありません。@から始まるTikTokのIDを入れてください。',
   TIMEOUT: '接続がタイムアウトしました。ネットワークを確認して再接続してください。',
   WORKER_EXIT: '接続処理が途中で終了しました。再接続してください。',
-  GIFT_METADATA_UNAVAILABLE: 'ギフト一覧を取得できませんでした。一部のギフト名・コイン数が不明になる場合があります。',
+  GIFT_METADATA_UNAVAILABLE: 'ギフト一覧を取得できませんでした。知らないギフトは「不明なギフト」として個数だけ数え、一覧が取れたら名前とコイン数を入れます。',
   SOURCE_ERROR: '接続元で受信エラーが通知されました。一部の通知が取れていない可能性があります。',
 };
 export const messageFor = code => CONNECT_MESSAGES[code] ?? `接続できませんでした（${code}）。`;
 
-/** 1回分の接続。'event' 'connected' 'failed' 'closed' 'warning' を発行する。 */
+/** 1回分の接続。'event' 'connected' 'failed' 'closed' 'warning' 'giftList' 'missed' を発行する。 */
 export class TikTokConnection extends EventEmitter {
   constructor({ user, signApiKey = '', timeoutMs = 30000, workerUrl = new URL('./connector-worker.mjs', import.meta.url) }) {
     super();
@@ -37,6 +37,8 @@ export class TikTokConnection extends EventEmitter {
       clearTimeout(this.timer); this.state = 'connected'; this.emit('connected', m);
     } else if (m.kind === 'failed') this.#fail(m.code);
     else if (m.kind === 'warning') this.emit('warning', m.code);
+    else if (m.kind === 'giftList') this.emit('giftList', m.gifts);
+    else if (m.kind === 'missed') this.emit('missed', m.missed);
     else if (m.kind === 'disconnected') this.#close('disconnected');
     else if (m.kind === 'ended') this.#close('ended');
   }
@@ -58,5 +60,7 @@ export class TikTokConnection extends EventEmitter {
     try { w.postMessage({ kind: 'disconnect' }); } catch {}
     setTimeout(() => w.terminate().catch(() => {}), 1500).unref?.();
   }
+  /** ギフト一覧を取り直す（知らないギフトが届いたとき。間隔は接続スレッド側で空ける） */
+  refreshGifts() { try { this.worker?.postMessage({ kind: 'refreshGifts' }); } catch {} }
   close() { this.#close('user'); }
 }

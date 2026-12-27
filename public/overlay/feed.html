@@ -19,6 +19,7 @@
 </head>
 <body>
 <div id="list"></div>
+<script src="/overlay/live.js"></script>
 <script>
 // URLの ?types=gift,follow,chat&max=6&life=20 で表示を変えられます
 const q = new URLSearchParams(location.search);
@@ -38,8 +39,7 @@ function add(e) {
   while (list.children.length > max) list.lastElementChild.remove();
   setTimeout(() => { row.classList.add('out'); setTimeout(() => row.remove(), 500); }, life * 1000);
 }
-const es = new EventSource('/events?role=feed');
-es.onmessage = ev => { const m = JSON.parse(ev.data); if (m.kind === 'event') add(m.event); };
+liveEvents('feed', m => { if (m.kind === 'event') add(m.event); });
 </script>
 </body>
 </html>
