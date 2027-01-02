@@ -118,11 +118,13 @@ const STATE_NAME = { idle: '未接続', connecting: '接続中…', live: '配�
 const OBS_NAME = { disconnected: '未接続', connecting: '接続中…', connected: '接続済み', error: 'エラー' };
 
 function takeState(d) {
-  Object.assign(S, { status: d.status, settings: d.settings, counters: d.counters, recent: d.recent, goals: d.goals, triggers: d.triggers, obs: d.obs, logs: d.logs, meta: d.meta, port: d.port, dataDir: d.dataDir, queue: d.status.queue, ranking: d.ranking, decoRank: !!d.decoRank, clips: d.clips ?? null, version: d.version });
+  Object.assign(S, { status: d.status, settings: d.settings, counters: d.counters, recent: d.recent, goals: d.goals, triggers: d.triggers, obs: d.obs, logs: d.logs, meta: d.meta, port: d.port, dataDir: d.dataDir, queue: d.status.queue, ranking: d.ranking, decoRank: !!d.decoRank, clips: d.clips ?? null, version: d.version, profileFile: d.profileFile ?? {} });
 }
 async function load() {
-  takeState(await api('/api/state'));
-  renderNav(); render(); renderClipReview();
+  const d = await api('/api/state');
+  takeState(d);
+  renderNav(); render(); renderClipReview(); renderProfileFile();
+  if (d.notice && !load.told) { load.told = true; toast(d.notice.text, !d.notice.ok); }
   api('/api/update').then(u => { S.update = u; renderUpdate(); }).catch(() => {});
 }
 
@@ -132,7 +134,7 @@ async function resync() {
   if (d.version !== S.version) return location.reload();   // アプリが新しい版に入れ替わった
   const switched = d.settings.account !== S.settings.account;
   takeState(d);
-  renderNav(); renderClipReview(); refreshDecoRankButtons();
+  renderNav(); renderClipReview(); renderProfileFile(); refreshDecoRankButtons();
   if (switched) { goalEditor = null; triggerEditor = null; if (['goals', 'triggers'].includes(S.tab)) render(); }
   if (S.tab === 'live') { renderConn(); renderStats(); renderFeed(); renderLiveGoals(); renderLiveRanking(); renderLogs(); renderRecorder(); }
   else if (S.tab === 'goals' && !goalEditor) renderGoals();
@@ -144,7 +146,7 @@ let lost = false;
 function connectEvents() {
   window.liveEvents('dashboard', m => {
     switch (m.kind) {
-      case 'status': S.status = m.status; S.queue = m.status.queue; renderNav(); if (S.tab === 'live') { renderConn(); } break;
+      case 'status': S.status = m.status; S.queue = m.status.queue; renderNav(); renderProfileAsk(); if (S.tab === 'live') { renderConn(); } break;
       case 'counters': S.counters = m.counters; if (m.recent) S.recent = m.recent; if (S.tab === 'live') { renderStats(); if (m.recent) renderFeed(); } break;
       case 'random': applyRandom(m.row); break;
       case 'recorder': S.recorder = m.recorder; renderRecorder(); break;
@@ -160,6 +162,7 @@ function connectEvents() {
       case 'goalReached': toast(`🎉 目標「${m.title}」${fmt(m.target)} 達成！`); break;
       case 'ranking': S.ranking = m.ranking; if (S.tab === 'live') renderLiveRanking(); break;
       case 'decoRank': S.decoRank = !!m.show; refreshDecoRankButtons(); break;
+      case 'profileFile': S.profileFile = m.profile; renderProfileFile(); break;
       case 'clips': S.clips = m.clips; renderRecorder(); renderClipReview(); break;
       case 'profile':
         S.settings = m.settings; S.goals = m.goals; S.triggers = m.triggers; goalEditor = null; triggerEditor = null;
@@ -1158,6 +1161,7 @@ function renderSettings() {
     giftStatusCard(),
     excludeCard(),
     welcomeCard(),
+    profileCard(),
     portableCard(),
     el('div', { class: 'card' }, el('h2', {}, 'データ'),
       el('div', { class: 'small muted' }, '記録はこのパソコンの中だけに保存されます：', S.dataDir ?? ''),
@@ -1405,6 +1409,116 @@ function welcomeCard() {
     el('div', { class: 'small muted' }, '「⚡ トリガー」の「初見・常連の来訪」で、歓迎のSEやメッセージを出せます。'));
 }
 
+// ---------- プロファイルのファイル（別のパソコンでも同じデータを使う） ----------
+const profileSummary = (s, media) => (!s ? null : el('ul', {},
+  el('li', {}, `配信の記録 ${fmt(s.sessions)}件`, s.lastSession ? `（最後の配信 ${dateTime(s.lastSession)}）` : ''),
+  el('li', {}, `リスナー ${fmt(s.listeners)}人`),
+  el('li', {}, `アカウント：${s.accounts.map(accountLabel).join('、') || 'なし'}`),
+  media == null ? null : el('li', {}, `素材ファイル ${fmt(media)}件`)));
+const savedBy = o => `${o?.savedAt ? dateTime(o.savedAt) + ' に保存' : ''}${o?.device ? `（${o.device}）` : ''}`;
+const pf = (path, body = {}) => api('/api/profile-file/' + path, { method: 'POST', body });
+async function reopenApp() {
+  if (window.livedeck?.restart) { toast('データを入れ替えて、TemaLive を開き直しています…'); await window.livedeck.restart(); }
+  else toast('用意ができました。TemaLive をいったん閉じて、開き直してください');
+}
+const PROFILE_STATE = { ok: '✅ 使えます', newer: '🆕 別のパソコンで更新されています', missing: '⚠ ファイルが見つかりません', error: '⚠ 読み書きできません', version: '⚠ TemaLive の更新が必要です', conflict: '⚠ どちらのデータを使うか選んでください' };
+
+/** 左下の印・終了するときの進み具合・どちらを使うかの確認・設定の画面を、いまの状態に合わせる */
+function renderProfileFile() {
+  const p = S.profileFile ?? {}, nav = $('#navProfile');
+  const warn = ['newer', 'missing', 'error', 'version', 'conflict'].includes(p.state);
+  nav.replaceChildren(warn ? el('a', { class: 'updateLink', onclick: () => { if (p.state === 'conflict') { askLater = false; renderProfileFile(); } else document.querySelector('#nav button[data-tab=settings]').click(); } }, p.state === 'newer' ? '🆕 プロファイルが更新されています' : '⚠ プロファイルを確認')
+    : p.saving && !p.closing ? el('span', {}, `💾 プロファイルに保存中… ${p.percent}%`) : '');
+  let wait = $('#profileClosing');
+  if (p.closing && p.saving) {
+    if (!wait) {
+      const skip = el('button', { class: 'btn', style: 'display:none', onclick: () => { if (confirm('保存せずに閉じますか？\nこのパソコンのデータは残り、次に開いて閉じるときに保存します。')) window.livedeck?.closeWithoutSaving(); } }, '保存せずに閉じる');
+      wait = el('div', { id: 'profileClosing' }, el('div', { class: 'clipBox', style: 'width:min(420px,100%)' }, el('b', {}, 'プロファイルのファイルに保存しています…'), el('div', { class: 'pct' }), el('div', { class: 'small muted' }, '終わると自動で閉じます。USBメモリは、閉じてから抜いてください。'), skip));
+      document.body.append(wait);
+      setTimeout(() => { skip.style.display = ''; }, 15000);
+    }
+    wait.querySelector('.pct').textContent = p.percent + '%';
+  } else wait?.remove();
+  renderProfileAsk();
+  const old = $('#profileState'); if (old) old.replaceWith(profileStateBox());
+}
+
+// 2台で別々に進んでいたとき：どちらを使うかを聞く
+let askLater = false;
+function renderProfileAsk() {
+  const p = S.profileFile ?? {}, old = $('#profileAsk');
+  const busy = ['connecting', 'live', 'reconnecting'].includes(S.status.state);
+  if (p.state !== 'conflict' || p.done || p.closing || askLater || busy) { old?.remove(); return; }
+  if (old) return;
+  const act = (use, msg) => guard(async () => {
+    if (!confirm(msg)) return;
+    const buttons = [...wrap.querySelectorAll('button')]; buttons.forEach(b => { b.disabled = true; });
+    try { const r = await pf('resolve', { use }); if (r.restart) await reopenApp(); else toast('このパソコンのデータを保存しました'); } finally { buttons.forEach(b => { b.disabled = false; }); }
+  });
+  const here = el('div', {});
+  api('/api/profile-file').then(s => here.replaceChildren(profileSummary(s.current))).catch(() => {});
+  const wrap = el('div', { id: 'profileAsk' }, el('div', { class: 'clipBox' },
+    el('h2', { style: 'margin:0' }, 'どちらのデータを使いますか？'),
+    el('div', { class: 'small muted' }, 'このパソコンとプロファイルのファイルで、データが別々に進んでいます。2つを1つに合わせることはできません。使わないほうも、このパソコンのバックアップに残します。'),
+    el('div', { class: 'choice' }, el('b', {}, '📁 プロファイルのファイル'), el('div', { class: 'small muted' }, savedBy(p.other)), profileSummary(p.other?.summary) ?? el('div', { class: 'small muted' }, '（中身を読めません）'),
+      el('div', {}, el('button', { class: 'btn primary', onclick: act('file', 'このパソコンのデータを、プロファイルのファイルの中身に置き換えて開き直します。よろしいですか？') }, 'ファイルのほうを使う'))),
+    el('div', { class: 'choice' }, el('b', {}, '💻 このパソコンのデータ'), here,
+      el('div', {}, el('button', { class: 'btn primary', onclick: act('here', 'プロファイルのファイルを、このパソコンのデータで上書きします。よろしいですか？') }, 'このパソコンのほうを使う'))),
+    el('div', { class: 'row' }, el('span', { class: 'grow small muted' }, '選ぶまで、ファイルには保存しません。'), el('button', { class: 'btn', onclick: () => { askLater = true; renderProfileFile(); } }, 'あとで決める'))));
+  document.body.append(wrap);
+}
+
+function profileStateBox() {
+  const p = S.profileFile ?? {};
+  if (!p.path) return el('div', { id: 'profileState' });
+  const fix = { newer: ['開き直して読み込む', guard(reopenApp)], conflict: ['選ぶ', () => { askLater = false; renderProfileFile(); }],
+    missing: ['この場所に作り直す', guard(async () => { if (confirm(p.path + '\nに、このパソコンのデータでファイルを作り直しますか？')) { await pf('resolve', { use: 'here' }); toast('保存しました'); } })] }[p.state];
+  return el('div', { id: 'profileState' },
+    el('div', { class: 'row', style: 'margin:8px 0' }, el('span', { class: 'code grow', style: 'word-break:break-all' }, p.path)),
+    el('div', { class: 'row small' }, el('span', { class: p.state === 'ok' ? '' : 'profileWarn' }, p.saving ? `💾 保存中… ${p.percent}%` : PROFILE_STATE[p.state] ?? ''), el('span', { class: 'muted grow' }, p.savedAt ? `最後に読み書きした内容：${dateTime(p.savedAt)} の保存` : ''),
+      fix ? el('button', { class: 'btn small primary', onclick: fix[1] }, fix[0]) : null),
+    p.message ? el('div', { class: 'small profileWarn' }, p.message) : null);
+}
+
+function profileCard() {
+  const panel = el('div'), undoRow = el('div'), linked = !!S.profileFile?.path;
+  // 終わるまで押せないようにし、失敗したら案内を消す
+  const step = (text, fn) => guard(async (...a) => {
+    const buttons = [...card.querySelectorAll('button')]; buttons.forEach(b => { b.disabled = true; });
+    try { panel.replaceChildren(el('div', { class: 'help' }, text)); await fn(...a); } catch (e) { panel.replaceChildren(); throw e; } finally { buttons.forEach(b => { b.disabled = false; }); }
+  });
+  const choose = mode => (window.livedeck?.chooseProfile ? window.livedeck.chooseProfile(mode) : Promise.resolve(prompt('ファイルの場所（最後が .temalive）')));
+  const again = text => { toast(text); if (S.tab === 'settings') card.replaceWith(profileCard()); };
+  const create = guard(async () => { const path = await choose('create'); if (path) await step('プロファイルのファイルを作っています…', async () => { S.profileFile = await pf('create', { path }); again('作りました。これからはこのファイルに保存します'); })(); });
+  const open = guard(async () => { const path = await choose('open'); if (path) await step('ファイルを確かめています…', async () => {
+    const r = await pf('open', { path }), empty = !r.current.sessions && !r.current.listeners;
+    panel.replaceChildren(el('div', { class: 'help' },
+      el('b', {}, 'このプロファイルを使います'), ` ${savedBy(r)}`, profileSummary(r.summary, r.media),
+      empty ? null : el('div', {}, r.safe ? 'いまのデータは、いま使っているプロファイルのファイルに保存してあります。' : `このパソコンにあるデータ（配信の記録 ${fmt(r.current.sessions)}件・リスナー ${fmt(r.current.listeners)}人）は、この中身に置き換わります。置き換える前のデータは残し、あとで戻せます。`),
+      r.onlyHere.count ? el('div', { class: 'profileWarn', style: 'margin:6px 0' }, `⚠ このパソコンにしか無い配信の記録が ${fmt(r.onlyHere.count)}件あります。2つのデータを1つに合わせることはできないので、置き換えると見えなくなります：`,
+        el('ul', {}, r.onlyHere.sessions.map(s => el('li', {}, `${dateTime(s.started)}　${accountLabel(s.account)}`)), r.onlyHere.count > r.onlyHere.sessions.length ? el('li', {}, 'ほか') : null)) : null,
+      r.needKey ? el('div', {}, '署名サービスのAPIキーは入っていないので、あとで「TikTok LIVEとの接続」に入れてください。') : null,
+      el('div', { class: 'row', style: 'margin-top:8px' },
+        el('button', { class: 'btn', onclick: guard(async () => { panel.replaceChildren(); await pf('cancel'); }) }, 'やめる'),
+        el('button', { class: 'btn primary', onclick: step('入れ替えの用意をしています…', async () => { await pf('apply', { id: r.id }); await reopenApp(); }) }, 'これを使って開き直す'))));
+  })(); });
+  const card = el('div', { class: 'card', id: 'profileCard' }, el('h2', {}, 'プロファイル（別のパソコンでも同じデータを使う）'),
+    hint('記録・名簿・目標・トリガー・素材を入れたファイルの場所を決めると、いつもそのファイルを使います。開いたときに読み込み、配信のあとと閉じるときに保存します。', 'profile'),
+    profileStateBox(),
+    el('div', { class: 'row', style: 'margin-top:8px' },
+      linked ? el('button', { class: 'btn', onclick: guard(async () => { const r = await pf('save'); toast(r.saved ? '保存しました' : '変わったところはありません。保存済みです'); }) }, 'いま保存する') : null,
+      el('button', { class: 'btn' + (linked ? '' : ' primary'), onclick: open }, linked ? '別のプロファイルを開く' : 'プロファイルを開く'),
+      el('button', { class: 'btn', onclick: create }, '新しいファイルを作る'),
+      linked ? el('button', { class: 'btn', onclick: guard(async () => { if (!confirm('このファイルを使うのをやめますか？\nファイルもこのパソコンのデータも、そのまま残ります。')) return; await pf('unlink'); S.profileFile = {}; again('このパソコンの中だけに保存します'); }) }, '使うのをやめる') : null),
+    linked ? null : el('div', { class: 'small muted', style: 'margin-top:6px' }, '「新しいファイルを作る」は、いまのデータでファイルを作ります。いまはこのパソコンの中だけに保存しています。'),
+    panel, undoRow);
+  api('/api/profile-file').then(t => {
+    if (t.undo) undoRow.replaceChildren(el('div', { class: 'row small muted', style: 'margin-top:8px' }, el('span', { class: 'grow' }, `${dateTime(t.undo.at)} に入れ替える前のデータが残っています。`),
+      el('button', { class: 'btn small', onclick: () => { if (confirm(`${dateTime(t.undo.at)} に入れ替える前のデータと、そのときのプロファイルの指定に戻します。\nいまのデータも消さずに残します。戻して開き直しますか？`)) step('戻す用意をしています…', async () => { await pf('undo'); await reopenApp(); })(); } }, '入れ替える前に戻す')));
+  }).catch(() => {});
+  return card;
+}
+
 function portableCard() {
   const withMedia = el('input', { type: 'checkbox' });
   const file = el('input', { type: 'file', accept: '.json,application/json', style: 'display:none' });
@@ -1444,8 +1558,8 @@ function portableCard() {
           toast(`読み込みました：目標 ${r.goals}件・トリガー ${r.triggers}件・素材 ${r.media.written.length}件${skipped}`);
         }) }, '読み込む'))));
   });
-  return el('div', { class: 'card' }, el('h2', {}, '設定の書き出し・読み込み'),
-    hint('今選んでいるアカウント（' + accountLabel(S.settings.account) + '）の目標・トリガーと素材を、1つのファイルにまとめます。', 'settings'),
+  return el('div', { class: 'card' }, el('h2', {}, '目標・トリガーの書き出し・読み込み'),
+    hint('今選んでいるアカウント（' + accountLabel(S.settings.account) + '）の目標・トリガーと素材だけを、1つのファイルにまとめます。記録は入らないので、ほかの配信者へのひな形にも使えます。', 'settings'),
     el('div', { class: 'row', style: 'margin-top:8px' },
       el('label', { class: 'check' }, withMedia, '素材ファイル（SE・動画）も含める'), el('span', { class: 'grow' }),
       el('button', { class: 'btn', onclick: download }, '書き出す'),

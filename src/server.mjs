@@ -6,12 +6,13 @@ import { join, extname, resolve, basename } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { Store } from './db.mjs';
+import { Store, SCHEMA_VERSION } from './db.mjs';
 import { Engine } from './engine.mjs';
 import { ObsClient } from './obs.mjs';
 import { GOAL_METRICS } from './goals.mjs';
 import { TRIGGER_EVENTS, ACTION_TYPES } from './triggers.mjs';
 import { MEDIA_EXT, safeMediaName, exportBundle, importBundle } from './portable.mjs';
+import { ProfileFile, startProfile } from './profile-file.mjs';
 import { readFileSync } from 'node:fs';
 import { WebSocketServer } from 'ws';
 import { createUpdateChecker } from './update.mjs';
@@ -41,7 +42,8 @@ const ts = ms => (ms ? new Date(ms).toLocaleString('ja-JP') : '');
 
 const TEST_USERS = [['1001', 'さくら', 'sakura_test'], ['1002', 'ゆうと', 'yuto_test'], ['1003', 'みなみ', 'minami_test'], ['1004', 'Ken', 'ken_test'], ['1005', 'あおい', 'aoi_test']];
 
-export async function createServer({ dir, port = 21213, host = '127.0.0.1', updateCheck = true, appVersion = APP_VERSION, onUpdate = () => {}, resizeImage = null, connectionFactory } = {}) {
+export async function createServer({ dir, port = 21213, host = '127.0.0.1', updateCheck = true, appVersion = APP_VERSION, onUpdate = () => {}, resizeImage = null, connectionFactory, onLoading = () => {} } = {}) {
+  const start = await startProfile(dir, { schemaVersion: SCHEMA_VERSION, appVersion, onLoading });   // 記録を開く前に、プロファイルのファイルから最新のデータを読み込む
   const store = new Store(dir);
   const mediaDir = join(dir, 'media');
   const icons = createGiftIconCache({ dir: join(dir, 'gift-icons'), resize: resizeImage });
@@ -50,6 +52,9 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
   const engine = new Engine({ store, obs, ...(connectionFactory ? { connectionFactory } : {}) });   // connectionFactory は試験用
   const clients = new Set();
   const clips = new GiftClips({ engine, dir: join(dir, 'recordings') });   // 高額ギフトの自動録画（録るのはアプリ版の録画の仕組み）
+  const profile = new ProfileFile({ engine, mediaDir, start, schemaVersion: SCHEMA_VERSION, appVersion });
+  const notice = start.notice;   // 起動したときに一度だけ出すお知らせ
+  if (notice) engine.log(notice.ok ? 'info' : 'error', notice.text);
   let decoRank = false;   // 季節の演出に飾りランキングを出しているか
 
   engine.overlayClientCount = () => [...clients].filter(c => c.role === 'alerts').length;
@@ -145,7 +150,7 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
     if (p === '/api/update/check' && m === 'POST') return json(res, await updates.check());
     if (p === '/api/state' && m === 'GET') return json(res, {
       status: engine.publicStatus(), settings: engine.publicSettings(), counters: engine.counters, recent: engine.recent,
-      goals: engine.goalViews(), triggers: engine.triggers, obs: obs.status(), logs: engine.logs, meta, port, dataDir: dir, ranking: engine.rankingView(), decoRank, clips: clips.view(), version: APP_VERSION,
+      goals: engine.goalViews(), triggers: engine.triggers, obs: obs.status(), logs: engine.logs, meta, port, dataDir: dir, ranking: engine.rankingView(), decoRank, clips: clips.view(), version: APP_VERSION, notice, profileFile: profile.view(),
     });
     if (p === '/api/connect' && m === 'POST') { const b = await body(req); engine.connect(b.user); return json(res, { ok: true }); }
     if (p === '/api/disconnect' && m === 'POST') { engine.disconnect(); return json(res, { ok: true }); }
@@ -247,6 +252,21 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
       const bundle = await body(req, 150 * 1024 * 1024);
       return json(res, await importBundle({ engine, mediaDir, bundle, mode: q.get('mode') === 'replace' ? 'replace' : 'merge', applySettings: q.get('settings') !== '0', overwriteMedia: q.get('overwriteMedia') === '1' }));
     }
+    // プロファイルのファイル（別のパソコンでも同じデータを使う）
+    if (p === '/api/profile-file' && m === 'GET') return json(res, await profile.status());
+    if (seg[0] === 'profile-file' && m === 'POST') {
+      const b = await body(req);
+      switch (seg[1]) {
+        case 'create': return json(res, await profile.create(b.path));
+        case 'open': return json(res, await profile.open(b.path));
+        case 'apply': await profile.apply(String(b.id ?? '')); return json(res, { ok: true });
+        case 'cancel': await profile.cancel(); return json(res, { ok: true });
+        case 'save': return json(res, await profile.save());
+        case 'resolve': return json(res, await profile.resolve(b.use === 'here' ? 'here' : 'file'));
+        case 'unlink': await profile.unlink(); return json(res, { ok: true });
+        case 'undo': await profile.undo(); return json(res, { ok: true });
+      }
+    }
     if (p === '/api/backup' && m === 'POST') return json(res, { file: store.backup() });
 
     // 素材ファイル
@@ -342,9 +362,9 @@ export async function createServer({ dir, port = 21213, host = '127.0.0.1', upda
 
   await new Promise((ok, fail) => { server.once('error', fail); server.listen(port, host, ok); });
   return {
-    url: `http://127.0.0.1:${port}/`, port, store, engine, obs, updates, clips,
+    url: `http://127.0.0.1:${port}/`, port, store, engine, obs, updates, clips, profile,
     async close() {
-      updates.stop(); clips.close(); engine.close(); obs.disconnect();
+      updates.stop(); profile.close(); clips.close(); engine.close(); obs.disconnect();
       for (const c of clients) { try { if (c.ws) c.ws.terminate(); else c.res.end(); } catch {} }
       // 動画の読み込みなどが途中で止まっていても、待たずに切って終わる
       const done = new Promise(r => server.close(r));
@@ -360,6 +380,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const dir = process.env.LIVEDECK_DATA ?? join(process.cwd(), '.data');
   const app = await createServer({ dir, port: Number(process.env.PORT) || 21213 });
   console.log(`TemaLive: ${app.url}  (data: ${dir})`);
-  const stop = async () => { await app.close(); process.exit(0); };
+  const stop = async () => { const r = await app.profile.finish(); if (!r.ok) console.error(r.message); await app.close(); process.exit(0); };
   process.on('SIGINT', stop); process.on('SIGTERM', stop);
 }

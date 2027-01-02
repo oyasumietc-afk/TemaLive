@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { avatarKey } from './normalize.mjs';
 import { giftKeys, giftInKeys } from './goals.mjs';
 
-const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 2;
 
 // ライブ配信の記録ではテスト送信を集計から除外する。テスト用セッションでは全件数える。
 const COUNTED = `(e.test = 0 OR s.mode = 'test')`;
